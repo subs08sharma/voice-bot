@@ -5,8 +5,8 @@ flowchart LR
     Browser <-->|WebRTC audio| LK[LiveKit Cloud]
     LK <-->|WebRTC audio| Transport[Pipecat LiveKit transport]
     Transport --> Flux --> User[User context and Flux turn policy]
-    User --> Groq[Groq with native speculation gate]
-    Groq --> Cartesia --> Output[Coordinated output]
+    User --> Router[OpenRouter with native speculation gate]
+    Router --> Cartesia --> Output[Coordinated output]
     Output --> Transport
     Output --> Assistant[Assistant context after output]
     Browser <-->|HTTP and telemetry WebSocket| API[FastAPI]

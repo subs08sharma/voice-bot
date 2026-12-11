@@ -1,5 +1,7 @@
 # Voice AI playground implementation plan
 
+The original plan below is historical. The design review adopted OpenRouter as the default LLM, kept direct Groq as an optional extension, and changed the default Flux thresholds to Balanced. The [current configuration guide](docs/configuration.md) and [benchmark guide](docs/benchmarking.md) describe the implemented behavior.
+
 This is a new repository. The initial release will support one human and one agent per room, with up to five rooms admitted concurrently by one FastAPI process. The first milestone is a browser conversation that proves the streaming path with the actual providers. Then isolate the effect of eager LLM execution, verify that withdrawn responses never reach synthesis, and measure its latency and inference cost on matched audio fixtures.
 
 ## Provider and SDK review

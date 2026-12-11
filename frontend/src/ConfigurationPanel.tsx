@@ -38,8 +38,14 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
     <div className="preset-buttons" role="group" aria-label="Experiment presets">
       <button type="button" aria-pressed={!value.eager_enabled} onClick={() => set('eager_enabled', false)}>Baseline</button>
       <button type="button" aria-pressed={value.eager_enabled} onClick={() => set('eager_enabled', true)}>Eager</button>
-      <button type="button" onClick={() => update({ ...value, eager_enabled: true, eot_threshold: 0.72,
-        eager_eot_threshold: 0.45, eot_timeout_ms: 650, tts_text_aggregation: 'token', tts_buffer_ms: 180 })}>Low latency</button>
+      {(Object.keys(capabilities.turn_presets) as (keyof Capabilities['turn_presets'])[]).map(name => {
+        const preset = capabilities.turn_presets[name]
+        return <button type="button" key={name} aria-pressed={value.eager_enabled &&
+          value.eager_eot_threshold === preset.eager_eot_threshold && value.eot_threshold === preset.eot_threshold &&
+          value.eot_timeout_ms === preset.eot_timeout_ms} onClick={() => update({ ...value, ...preset, eager_enabled: true })}>
+          {name[0].toUpperCase() + name.slice(1)}
+        </button>
+      })}
     </div>
     {section('Turn detection', <>
       {select('Flux model', 'stt_model', { 'flux-general-en': 'Flux · English', 'flux-general-multi': 'Flux · Multilingual' })}
@@ -47,6 +53,7 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       {value.eager_enabled && number('Eager threshold', 'eager_eot_threshold', 0.3, 0.9, 0.01)}
       {number('Final threshold', 'eot_threshold', 0.5, 0.99, 0.01)}
       {number('EOT timeout (ms)', 'eot_timeout_ms', 500, 60000)}
+      {value.eager_enabled && number('Speculation timeout (ms)', 'speculation_timeout_ms', 500, 60000)}
       {toggle('Silero VAD', 'enable_silero_vad')}
       {value.enable_silero_vad && <>
         {number('Confidence', 'vad_confidence', 0.1, 1, 0.01)}
@@ -56,11 +63,22 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       </>}
     </>, true)}
     {section('Language model', <>
-      <label className="select-row">Groq model<select value={value.llm_model} onChange={event => {
+      <label className="select-row">{capabilities.llm_backend === 'openrouter' ? 'OpenRouter' : 'Groq'} model<select value={value.llm_model} onChange={event => {
         const model = event.target.value
         update({ ...value, llm_model: model, llm_reasoning_effort: capabilities.models[model][0] })
       }}>{Object.keys(capabilities.models).map(model => <option key={model}>{model}</option>)}</select></label>
       {select('Reasoning effort', 'llm_reasoning_effort', options(capabilities.models[value.llm_model] ?? []))}
+      {capabilities.llm_backend === 'openrouter' && <>
+        <label className="select-row">Upstream provider<select value={value.llm_upstream_provider ?? ''}
+          onChange={event => update({ ...value, llm_upstream_provider: event.target.value || null,
+            llm_routing_priority: event.target.value ? 'default' : value.llm_routing_priority })}>
+          <option value="">Automatic</option>
+          {capabilities.upstream_providers.map(provider => <option key={provider}>{provider}</option>)}
+        </select></label>
+        {!value.llm_upstream_provider && select('Routing priority', 'llm_routing_priority',
+          { default: 'OpenRouter default', latency: 'Lowest latency', throughput: 'Highest throughput', price: 'Lowest price' })}
+        {toggle('Allow provider fallback', 'llm_allow_fallbacks')}
+      </>}
       {number('Temperature', 'llm_temperature', 0, 2, 0.05)}
       {number('Completion token cap', 'llm_max_completion_tokens', 64, 1024)}
       {number('History turns', 'history_turns', 1, 30)}

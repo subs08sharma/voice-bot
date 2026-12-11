@@ -24,7 +24,8 @@ export function timeline(turn: Turn): { origin: number; extent: number; spans: S
   for (const gen of Object.values(turn.generations)) {
     const start = gen['llm.started']
     const finish = gen['llm.completed'] ?? gen['speculation.cancelled'] ?? gen['llm.first_speakable']
-    add(gen.speculative ? gen['speculation.cancelled'] ? 'Eager · cancelled' : 'Eager Groq' : 'Groq', start, finish,
+    const backend = gen.backend === 'groq' ? 'Groq' : 'OpenRouter'
+    add(gen.speculative ? gen['speculation.cancelled'] ? 'Eager · cancelled' : `Eager ${backend}` : backend, start, finish,
       gen.speculative ? 'eager' : 'llm')
     add('Cartesia', gen['tts.submitted'], gen['tts.audio'], 'tts')
   }

@@ -61,7 +61,7 @@ def settings(**kwargs):
         livekit_api_key="fake",
         livekit_api_secret="fake-signing-key-32-characters-long",
         deepgram_api_key="fake",
-        groq_api_key="fake",
+        openrouter_api_key="fake",
         cartesia_api_key="fake",
         **kwargs,
     )
@@ -183,3 +183,50 @@ def test_livekit_join_grants_have_no_cross_room_permissions():
     assert grant.can_publish_sources == ["microphone"]
     assert grant.can_publish_data is False
     assert not grant.room_admin and not grant.room_record and not grant.room_create
+
+
+def test_openrouter_primary_credential_and_optional_direct_groq():
+    config = SessionConfiguration(tts_voice_id="test")
+    primary = Settings(
+        llm_backend="openrouter", openrouter_api_key="", groq_api_key="", _env_file=None
+    )
+    assert "GROQ_API_KEY" not in primary.missing(config)
+    assert "OPENROUTER_API_KEY" in primary.missing(config)
+    direct = Settings(llm_backend="groq", groq_api_key="", _env_file=None)
+    assert "GROQ_API_KEY" in direct.missing(config)
+    assert "OPENROUTER_API_KEY" not in direct.missing(config)
+    routed = SessionConfiguration(llm_upstream_provider="groq")
+    with pytest.raises(ValueError, match="require the OpenRouter backend"):
+        direct.validate_llm(routed)
+
+
+async def test_requested_revision_remains_pending_until_provider_confirms():
+    initial_ready = asyncio.Event()
+    replacement_ready = asyncio.Event()
+
+    async def factory(_runtime, _config, revision, history):
+        handle = Handle(history)
+        handle.ready = (initial_ready if revision == 1 else replacement_ready).wait
+        return handle
+
+    config = SessionConfiguration(tts_voice_id="test")
+    manager = SessionManager(settings(), config, Media(), factory)
+    session = await manager.create("local", config)
+    runtime = manager.get(session["session_id"], session["capability"])
+    try:
+        await until(lambda: runtime.configuration_status["state"] == "applying")
+        assert runtime.snapshot()["effective_revision"] is None
+        initial_ready.set()
+        await until(lambda: runtime.state == "active")
+        requested = SessionConfiguration(tts_voice_id="test", llm_upstream_provider="groq")
+        runtime.stage(requested, 1)
+        await until(lambda: runtime.configuration_status["state"] == "applying")
+        snapshot = runtime.snapshot()
+        assert snapshot["effective_revision"] == 1 and snapshot["desired_revision"] == 2
+        assert snapshot["configuration"]["llm_upstream_provider"] is None
+        assert snapshot["desired_configuration"]["llm_upstream_provider"] == "groq"
+        replacement_ready.set()
+        await until(lambda: runtime.configuration_status["state"] == "applied")
+        assert runtime.revision == 2
+    finally:
+        await manager.shutdown()

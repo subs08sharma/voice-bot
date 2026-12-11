@@ -139,7 +139,7 @@ export function useConversation() {
         failures = 0
         setTelemetry('live')
         setSnapshot(data.snapshot)
-        const nextFiller = data.snapshot.configuration.enable_cached_acknowledgements
+        const nextFiller = (data.snapshot.configuration ?? data.snapshot.desired_configuration).enable_cached_acknowledgements
         if (nextFiller !== fillerEnabled.current) {
           fillerEnabled.current = nextFiller
           setPlaybackEstimate(undefined)

@@ -97,3 +97,48 @@ def test_annotated_transcript_error_uses_reference_word_count():
     events = [{"type": "transcript.final", "data": {"text": "Please say blue"}}]
     assert transcript_error(scene, events) == {"reference_words": 3, "edit_errors": 1, "wer": 1 / 3}
     assert transcript_error({"turns": []}, events)["wer"] is None
+
+
+def test_report_retains_slow_missed_failed_and_premature_turns(tmp_path):
+    scene = {
+        "turns": [
+            {"start_sample": 0, "end_sample": 1600},
+            {"start_sample": 20000, "end_sample": 21500},
+            {"start_sample": 40000, "end_sample": 41500},
+        ]
+    }
+    clock = 10.0
+    onsets = Onsets()
+    onsets.points = [(clock + 0.9, "substantive"), (clock + 2.55, "substantive")]
+    rows = turn_rows(scene, clock, onsets, measurable=True)
+    failed = turn_rows({"turns": [scene["turns"][0]]}, clock, Onsets(), measurable=False)
+    failed[0]["outcome"] = "failed"
+    common = {"preset": "balanced", "scene": "short", "mode": "livekit", "warm": False}
+    write_reports(
+        tmp_path,
+        [
+            {
+                **common,
+                "id": "ok",
+                "rows": rows,
+                "metrics": {
+                    "attempts": 2,
+                    "commits": 1,
+                    "cancellations": 1,
+                    "requests": 3,
+                    "observed_endings": 4,
+                    "excess_endings": 1,
+                },
+            },
+            {**common, "id": "failed", "rows": failed, "error": "TimeoutError"},
+        ],
+    )
+    report = json.loads((tmp_path / "summary.json").read_text())[0]
+    assert report["p50"] == 800
+    assert report["below_500_percent"] == 0
+    assert (
+        report["missed_responses"] == report["premature_responses"] == report["failed_turns"] == 1
+    )
+    assert report["expected_responses"] == 4
+    assert report["cancellation_rate"] == 0.5
+    assert report["extra_inference_requests"] == report["excess_endings"] == 1

@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import MODELS, PHRASES, SessionConfiguration, SessionDefaults, Settings
+from .config import MODELS, PHRASES, TURN_PRESETS, SessionConfiguration, SessionDefaults, Settings
 from .pipeline import AcknowledgementCache, build_pipeline
 from .sessions import LiveKitMedia, SessionError, SessionManager
 
@@ -137,7 +137,12 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     @app.get("/api/config/capabilities")
     async def capabilities():
         return {
-            "models": {model: MODELS[model] for model in settings.groq_models},
+            "models": {model: MODELS[model] for model in settings.llm_models},
+            "llm_backend": settings.llm_backend,
+            "upstream_providers": settings.openrouter_providers
+            if settings.llm_backend == "openrouter"
+            else (),
+            "turn_presets": TURN_PRESETS,
             "voices": settings.voices(defaults),
             "acknowledgements": PHRASES,
             "modes": ["direct"],
@@ -193,6 +198,8 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     @app.post("/api/sessions/{session_id}/reset", status_code=202)
     async def reset(session_id: str, body: ResetRequest, authorization: Authorization = ""):
         runtime = manager.get(session_id, capability(authorization))
+        if runtime.configuration is None:
+            raise SessionError(409, "Reset requires an effective configuration")
         return runtime.stage(runtime.configuration, body.expected_revision, reset=True)
 
     @app.delete("/api/sessions/{session_id}", status_code=202)

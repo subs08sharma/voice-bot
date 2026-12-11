@@ -1,7 +1,7 @@
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_FILES = ("../.env", ".env")
@@ -17,6 +17,14 @@ MODELS = {
     "openai/gpt-oss-120b": ("low", "medium", "high"),
     "qwen/qwen3.8-27b": ("none", "default", "low", "medium", "high"),
 }
+TURN_PRESETS = {
+    "conservative": {"eager_eot_threshold": 0.5, "eot_threshold": 0.85, "eot_timeout_ms": 2000},
+    "balanced": {"eager_eot_threshold": 0.4, "eot_threshold": 0.7, "eot_timeout_ms": 1000},
+    "aggressive": {"eager_eot_threshold": 0.3, "eot_threshold": 0.6, "eot_timeout_ms": 500},
+}
+ProviderSlug = Annotated[
+    str, StringConstraints(max_length=80, pattern=r"^[a-z0-9-]+(?:/[a-z0-9-]+)*$")
+]
 PHRASES = ("Let me think.", "One moment.", "Okay.", "Let me check.")
 PROMPT = (
     "You are a helpful, natural conversational voice assistant. Respond directly and concisely "
@@ -31,9 +39,12 @@ class SessionConfiguration(BaseModel):
 
     stt_model: Literal["flux-general-en", "flux-general-multi"] = "flux-general-en"
     eager_enabled: bool = True
-    eager_eot_threshold: float = Field(0.5, ge=0.3, le=0.9)
-    eot_threshold: float = Field(0.8, ge=0.5, le=0.99)
-    eot_timeout_ms: int = Field(1000, ge=500, le=60000)
+    eager_eot_threshold: float = Field(
+        TURN_PRESETS["balanced"]["eager_eot_threshold"], ge=0.3, le=0.9
+    )
+    eot_threshold: float = Field(TURN_PRESETS["balanced"]["eot_threshold"], ge=0.5, le=0.99)
+    eot_timeout_ms: int = Field(TURN_PRESETS["balanced"]["eot_timeout_ms"], ge=500, le=60000)
+    speculation_timeout_ms: int = Field(5000, ge=500, le=60000)
     enable_silero_vad: bool = False
     vad_confidence: float = Field(0.7, ge=0.1, le=1)
     vad_start_secs: float = Field(0.2, ge=0.05, le=1)
@@ -43,6 +54,9 @@ class SessionConfiguration(BaseModel):
         "openai/gpt-oss-20b"
     )
     llm_reasoning_effort: Literal["none", "default", "low", "medium", "high"] = "low"
+    llm_upstream_provider: ProviderSlug | None = None
+    llm_routing_priority: Literal["default", "latency", "throughput", "price"] = "default"
+    llm_allow_fallbacks: bool = True
     llm_temperature: float = Field(0.4, ge=0, le=2)
     llm_max_completion_tokens: int = Field(512, ge=64, le=1024)
     system_prompt: str = Field(PROMPT, min_length=1, max_length=4000)
@@ -89,6 +103,8 @@ class Settings(BaseSettings):
     livekit_api_key: SecretStr = SecretStr("")
     livekit_api_secret: SecretStr = SecretStr("")
     deepgram_api_key: SecretStr = SecretStr("")
+    llm_backend: Literal["openrouter", "groq"] = "openrouter"
+    openrouter_api_key: SecretStr = SecretStr("")
     groq_api_key: SecretStr = SecretStr("")
     cartesia_api_key: SecretStr = SecretStr("")
     stt_region: Literal["global", "us", "eu", "au", "in"] = "global"
@@ -106,16 +122,35 @@ class Settings(BaseSettings):
     enable_event_stream: bool = True
     public_origin: str = ""
     tts_voice_ids: tuple[str, ...] = ()
-    groq_models: tuple[str, ...] = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
+    llm_models: tuple[str, ...] = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
+    openrouter_providers: tuple[ProviderSlug, ...] = ("groq", "deepinfra/bf16", "coreweave/fp4")
     frontend_dist: Path = Path("../frontend/dist")
 
     @model_validator(mode="after")
     def provider_constraints(self):
         if self.livekit_url and not self.livekit_url.startswith(("wss://", "ws://")):
             raise ValueError("LIVEKIT_URL must be a WebSocket URL")
-        if not self.groq_models or set(self.groq_models) - MODELS.keys():
-            raise ValueError("GROQ_MODELS must use supported Groq model IDs")
+        if not self.llm_models or set(self.llm_models) - MODELS.keys():
+            raise ValueError("LLM_MODELS must use supported model IDs")
+        if self.llm_backend == "openrouter" and not self.openrouter_providers:
+            raise ValueError("OPENROUTER_PROVIDERS must include at least one upstream route")
         return self
+
+    def validate_llm(self, config: SessionConfiguration) -> None:
+        if config.llm_model not in self.llm_models:
+            raise ValueError("This LLM model is not enabled for the deployment")
+        if self.llm_backend == "groq":
+            if (
+                config.llm_upstream_provider
+                or config.llm_routing_priority != "default"
+                or not config.llm_allow_fallbacks
+            ):
+                raise ValueError("OpenRouter routing settings require the OpenRouter backend")
+        elif (
+            config.llm_upstream_provider
+            and config.llm_upstream_provider not in self.openrouter_providers
+        ):
+            raise ValueError("Choose an enabled OpenRouter upstream provider")
 
     def missing(self, defaults: SessionConfiguration) -> list[str]:
         required = {
@@ -123,7 +158,11 @@ class Settings(BaseSettings):
             "LIVEKIT_API_KEY": self.livekit_api_key.get_secret_value(),
             "LIVEKIT_API_SECRET": self.livekit_api_secret.get_secret_value(),
             "DEEPGRAM_API_KEY": self.deepgram_api_key.get_secret_value(),
-            "GROQ_API_KEY": self.groq_api_key.get_secret_value(),
+            **(
+                {"OPENROUTER_API_KEY": self.openrouter_api_key.get_secret_value()}
+                if self.llm_backend == "openrouter"
+                else {"GROQ_API_KEY": self.groq_api_key.get_secret_value()}
+            ),
             "CARTESIA_API_KEY": self.cartesia_api_key.get_secret_value(),
             "TTS_VOICE_ID": defaults.tts_voice_id,
         }

@@ -136,10 +136,12 @@ class ConversationRuntime:
         self.providers: dict[str, str] = {}
         self.transcript: deque[Payload] = deque(maxlen=60)
         self.partial = ""
-        self.configuration = session.agent.configuration
-        self.revision = 1
+        self.desired_configuration = session.agent.configuration
+        self.desired_revision = 1
+        self.configuration: SessionConfiguration | None = None
+        self.revision = 0
         self.next_revision = 2
-        self.configuration_status: Payload = {"state": "applied", "revision": 1}
+        self.configuration_status: Payload = {"state": "pending", "revision": 1}
         self.pending: tuple[SessionConfiguration, int, bool] | None = None
         self.rebuilding = False
         self.wake = asyncio.Event()
@@ -192,7 +194,10 @@ class ConversationRuntime:
             "providers": self.providers.copy(),
             "human_connected": self.participant_connected,
             "revision": self.revision,
-            "configuration": self.configuration.model_dump(),
+            "effective_revision": self.revision or None,
+            "configuration": self.configuration.model_dump() if self.configuration else None,
+            "desired_revision": self.desired_revision,
+            "desired_configuration": self.desired_configuration.model_dump(),
             "configuration_status": self.configuration_status,
             "transcript": list(self.transcript),
             "partial": self.partial,
@@ -205,12 +210,14 @@ class ConversationRuntime:
         self.emit("session.state", data={"state": state, "reason": reason})
 
     def stage(self, config: SessionConfiguration, expected: int, *, reset=False) -> Payload:
-        if self.close_reason or self.state == "failed":
-            raise SessionError(409, "The session is ending")
+        if self.close_reason or self.state != "active":
+            raise SessionError(409, "Configuration changes require an active session")
         if self.pending or self.rebuilding or expected != self.revision:
             raise SessionError(409, "Configuration changed or an update is already pending")
         revision = self.next_revision
         self.next_revision += 1
+        self.desired_configuration = config
+        self.desired_revision = revision
         self.pending = (config, revision, reset)
         self.config_status("pending", revision, reset=reset)
         self.wake.set()
@@ -242,12 +249,14 @@ class ConversationRuntime:
     async def _start_pipeline(
         self, config: SessionConfiguration, revision: int, history: History
     ) -> PipelineHandle:
-        handle = await self.factory(self, config, revision, history)
+        handle = None
         try:
             async with asyncio.timeout(self.settings.provider_timeout_seconds):
+                handle = await self.factory(self, config, revision, history)
                 await handle.ready()
         except BaseException:
-            await handle.stop()
+            if handle is not None:
+                await handle.stop()
             raise
         return handle
 
@@ -255,7 +264,13 @@ class ConversationRuntime:
         handle = None
         self.set_state("starting")
         try:
-            handle = await self._start_pipeline(self.configuration, self.revision, [])
+            self.config_status("applying", self.desired_revision)
+            handle = await self._start_pipeline(
+                self.desired_configuration, self.desired_revision, []
+            )
+            self.configuration = self.desired_configuration
+            self.revision = self.desired_revision
+            self.config_status("applied", self.revision)
             self.set_state("active")
             while not self.close_reason:
                 expiry = self.expiry(time.monotonic())
@@ -276,9 +291,16 @@ class ConversationRuntime:
                             config, revision, [] if reset else history
                         )
                     except Exception:  # noqa: BLE001 - rollback any replacement pipeline failure
-                        self.config_status("failed", revision, reason="Reconfiguration failed")
+                        self.desired_configuration = self.configuration
+                        self.desired_revision = self.revision
+                        self.config_status("rolling_back", revision)
                         handle = await self._start_pipeline(
                             self.configuration, self.revision, history
+                        )
+                        self.config_status(
+                            "failed",
+                            revision,
+                            reason="Provider confirmation failed. Restored the previous revision.",
                         )
                     else:
                         self.configuration = config
@@ -300,6 +322,12 @@ class ConversationRuntime:
             raise
         except Exception as exc:  # noqa: BLE001 - always report terminal runtime failures
             log.warning("Room %s pipeline stopped (%s)", self.session.id, type(exc).__name__)
+            if self.configuration_status["state"] in ("applying", "rolling_back"):
+                self.config_status(
+                    "failed",
+                    self.configuration_status["revision"],
+                    reason="Provider confirmation or recovery failed",
+                )
             self.emit(
                 "provider.error",
                 data={
@@ -341,8 +369,10 @@ class SessionManager:
         self.startups: set[asyncio.Task] = set()
 
     def validate(self, config: SessionConfiguration):
-        if config.llm_model not in self.settings.groq_models:
-            raise SessionError(422, "This Groq model is not enabled for the deployment")
+        try:
+            self.settings.validate_llm(config)
+        except ValueError as exc:
+            raise SessionError(422, str(exc)) from None
         if (
             config.tts_voice_id or self.defaults.tts_voice_id
         ) and config.tts_voice_id not in self.settings.voices(self.defaults):

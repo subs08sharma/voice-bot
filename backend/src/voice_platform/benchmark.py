@@ -23,7 +23,7 @@ from pipecat.transports.base_transport import BaseTransport, TransportParams
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from .config import SessionConfiguration, SessionDefaults, Settings
+from .config import TURN_PRESETS, SessionConfiguration, SessionDefaults, Settings
 from .domain import AgentDefinition, ConversationRoom, ConversationSession, Participant
 from .pipeline import AcknowledgementAudioFrame, AcknowledgementCache, build_pipeline
 from .sessions import ConversationRuntime, LiveKitMedia
@@ -137,11 +137,21 @@ def turn_rows(scene, anchor, onsets, *, measurable: bool):
         in_window = [(at, kind) for at, kind in points if start <= at < next_start]
         first = next((at for at, kind in in_window if measurable and kind != "ack"), None)
         acknowledgement = next((at for at, kind in in_window if kind == "ack"), None)
+        expected = turn.get("expected_reply", True)
+        result = "unattributed"
+        if measurable:
+            if first is None:
+                result = "missed" if expected else "silent"
+            elif not expected:
+                result = "unexpected_response"
+            else:
+                result = "premature" if first < end else "measured"
         rows.append(
             {
                 "turn": index + 1,
                 "reference": turn.get("reference"),
-                "expected_reply": turn.get("expected_reply", True),
+                "expected_reply": expected,
+                "outcome": result,
                 "speech_end_sample": turn["end_sample"],
                 "first_response_ms": round((first - end) * 1000, 2) if first is not None else None,
                 "first_ack_ms": round((acknowledgement - end) * 1000, 2)
@@ -152,6 +162,20 @@ def turn_rows(scene, anchor, onsets, *, measurable: bool):
             }
         )
     return rows
+
+
+def trial_counts(scene, events):
+    expected = len(scene["turns"])
+    endings = sum(event["type"] == "flux.end" for event in events)
+    requests = [event for event in events if event["type"] == "llm.started"]
+    return {
+        "observed_endings": endings,
+        "excess_endings": max(0, endings - expected),
+        "attempts": sum(bool(event["data"].get("speculative")) for event in requests),
+        "commits": sum(event["type"] == "speculation.committed" for event in events),
+        "cancellations": sum(event["type"] == "speculation.cancelled" for event in events),
+        "requests": len(requests),
+    }
 
 
 def transcript_error(scene, events):
@@ -235,7 +259,10 @@ async def pipeline_replay(scene, audio, config, warmup):
                 "pacing_max_ms": round(slip, 2),
                 "startup_ms": round(setup_ms, 2),
                 "events": events,
-                "metrics": runtime.log.metrics.snapshot(),
+                "metrics": trial_counts(scene, events),
+                "unexpected_audio_onsets": len([1 for at, _ in onsets.points if at >= anchor])
+                if not scene["turns"]
+                else 0,
                 "recognition": transcript_error(scene, events),
                 "premature_eot": premature_eot,
             }
@@ -307,9 +334,14 @@ async def livekit_replay(scene, audio, config, warmup, base_url):
                 while True:
                     state = await http.get(url, headers=headers)
                     state.raise_for_status()
-                    if state.json()["state"] == "active":
+                    snapshot = state.json()
+                    if snapshot["state"] == "active":
+                        if snapshot["configuration"] != config.model_dump(mode="json"):
+                            raise ValueError(
+                                "The server did not activate the requested benchmark configuration"
+                            )
                         break
-                    if state.json()["state"] in ("failed", "closed"):
+                    if snapshot["state"] in ("failed", "closed"):
                         raise RuntimeError("Agent pipeline failed during startup")
                     await asyncio.sleep(0.15)
             setup_ms = (time.monotonic() - started) * 1000
@@ -323,15 +355,28 @@ async def livekit_replay(scene, audio, config, warmup, base_url):
                     while True:
                         state = await http.get(url, headers=headers)
                         state.raise_for_status()
-                        if onsets.points and state.json()["agent_state"] == "listening":
+                        snapshot = state.json()
+                        if onsets.points and snapshot["agent_state"] == "listening":
                             break
                         await asyncio.sleep(0.15)
-            cursor = max(events, default=0)
+            cursor = snapshot["cursor"]
             anchor, slip = await paced_replay(audio, publish)
             await asyncio.sleep(scene.get("tail_seconds", 2.5))
             status = await http.get(url, headers=headers)
             status.raise_for_status()
-            recorded = [event for seq, event in sorted(events.items()) if seq > cursor]
+            end_cursor = status.json()["cursor"]
+            if end_cursor > cursor and max(events, default=0) < end_cursor:
+                # Allow the independently polled event channel to deliver the final snapshot.
+                try:
+                    async with asyncio.timeout(1):
+                        while max(events, default=0) < end_cursor:
+                            await asyncio.sleep(0.05)
+                except TimeoutError:
+                    pass
+            recorded = [
+                event for seq, event in sorted(events.items()) if cursor < seq <= end_cursor
+            ]
+            complete_events = len(recorded) == end_cursor - cursor
             return {
                 "rows": turn_rows(
                     scene, anchor, onsets, measurable=not config.enable_cached_acknowledgements
@@ -339,9 +384,13 @@ async def livekit_replay(scene, audio, config, warmup, base_url):
                 "pacing_max_ms": round(slip, 2),
                 "startup_ms": round(setup_ms, 2),
                 "events": recorded,
-                "metrics": status.json()["metrics"],
+                "metrics": trial_counts(scene, recorded) if complete_events else None,
+                "event_coverage_complete": complete_events,
+                "unexpected_audio_onsets": len([1 for at, _ in onsets.points if at >= anchor])
+                if not scene["turns"]
+                else 0,
                 "media_clock": "harness_monotonic",
-                "recognition": transcript_error(scene, recorded) if recorded else None,
+                "recognition": transcript_error(scene, recorded) if complete_events else None,
             }
         finally:
             for task in tasks:
@@ -379,31 +428,51 @@ def write_reports(output: Path, records: list[dict]):
         "Latency runs from annotated speech end to the first detected substantive PCM onset.",
         "LiveKit receiver onset does not include hardware speaker playout. Warm-up runs share the session with the measured fixture.",
         "",
-        "| Preset | Runs | Errors | Samples | P50 ms | P95 ms | P99 ms | Below 500 ms |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Preset | Runs | Errors | Measured | Missed | Failed turns | Premature replies | Unattributed | P50 ms | P95 ms | P99 ms | Below 500 ms |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for preset in sorted({run["preset"] for run in records}):
         runs = [run for run in records if run["preset"] == preset]
-        matched = [
-            row
-            for row in rows
-            if row["preset"] == preset and row["expected_reply"] and not row["premature_audio"]
-        ]
-        values = [
-            row["first_response_ms"] for row in matched if row["first_response_ms"] is not None
-        ]
+        matched = [row for row in rows if row["preset"] == preset and row["expected_reply"]]
+        values = [row["first_response_ms"] for row in matched if row["outcome"] == "measured"]
         stats = distribution(values)
         errors = sum("error" in run for run in runs)
+        observed = [run["metrics"] for run in runs if run.get("metrics") is not None]
         totals = {
-            field: sum(run.get("metrics", {}).get(field, 0) for run in runs)
-            for field in ("attempts", "commits", "cancellations", "requests")
+            field: sum(run.get(field, 0) for run in observed) if observed else None
+            for field in (
+                "attempts",
+                "commits",
+                "cancellations",
+                "requests",
+                "observed_endings",
+                "excess_endings",
+            )
         }
+        cancellations, attempts = totals["cancellations"], totals["attempts"]
+        rate = round(cancellations / attempts, 4) if attempts else None
+        missed = sum(row["outcome"] == "missed" for row in matched)
+        failed = sum(row["outcome"] == "failed" for row in matched)
+        premature = sum(row["outcome"] == "premature" for row in matched)
+        unattributed = sum(row["outcome"] == "unattributed" for row in matched)
+        premature_eot = [run["premature_eot"] for run in runs if "premature_eot" in run]
         aggregates.append(
             {
                 "preset": preset,
                 "runs": len(runs),
                 "errors": errors,
-                "unmeasured": len(matched) - len(values),
+                "expected_responses": len(matched),
+                "missed_responses": missed,
+                "failed_turns": failed,
+                "premature_responses": premature,
+                "unattributed_responses": unattributed,
+                "premature_eot": sum(premature_eot) if premature_eot else None,
+                "unexpected_audio_onsets": sum(
+                    run.get("unexpected_audio_onsets", 0) for run in runs
+                ),
+                "cancellation_rate": rate,
+                "extra_inference_requests": cancellations,
+                "event_coverage_runs": len(observed),
                 **stats,
                 **totals,
             }
@@ -417,6 +486,10 @@ def write_reports(output: Path, records: list[dict]):
                     len(runs),
                     errors,
                     stats["samples"],
+                    missed,
+                    failed,
+                    premature,
+                    unattributed,
                     stats["p50"],
                     stats["p95"],
                     stats["p99"],
@@ -428,10 +501,32 @@ def write_reports(output: Path, records: list[dict]):
     report.extend(
         [
             "",
-            "Premature output and missing samples are available in the per-turn CSV. Raw pipeline events use the server monotonic clock.",
+            "Latency percentiles include every attributable, non-premature reply, including slow replies. Failed and missed replies remain in the expected-response counts.",
+            "Only runs with captured turn events contribute to the following counters. Excess endings are a lower bound on over-segmentation against the fixture's annotated turn count.",
             "",
+            "| Preset | Event coverage | Excess endings | Premature EOT | LLM requests | Speculations | Cancelled | Cancellation rate | Extra inference requests |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
+    for row in aggregates:
+        report.append(
+            "| "
+            + " | ".join(
+                str(row[key]) if row[key] is not None else "N/A"
+                for key in (
+                    "preset",
+                    "event_coverage_runs",
+                    "excess_endings",
+                    "premature_eot",
+                    "requests",
+                    "attempts",
+                    "cancellations",
+                    "cancellation_rate",
+                    "extra_inference_requests",
+                )
+            )
+            + " |"
+        )
     (output / "report.md").write_text("\n".join(report))
     (output / "summary.json").write_text(json.dumps(aggregates, indent=2) + "\n")
     for name, entries in (("turns.csv", rows), ("summary.csv", aggregates)):
@@ -450,13 +545,25 @@ async def run(args):
     baseline = SessionDefaults().model_dump()
     if args.config:
         baseline.update(json.loads(args.config.read_text()))
-    presets = ("baseline", "eager") if args.preset == "both" else (args.preset,)
+    presets = {"both": ("baseline", "eager"), "all": ("baseline", *TURN_PRESETS)}.get(
+        args.preset, (args.preset,)
+    )
+    settings = Settings()
     slots = asyncio.Semaphore(args.concurrency)
     warmup = load_audio(args.manifest.parent / manifest["warmup"]) if args.warm else None
 
     async def measure(scene, preset, iteration):
         config = SessionConfiguration.model_validate(
-            {**baseline, "eager_enabled": preset == "eager"}
+            {
+                **baseline,
+                **TURN_PRESETS.get(preset, {}),
+                "eager_enabled": preset != "baseline",
+                "llm_upstream_provider": args.upstream_provider
+                or baseline["llm_upstream_provider"]
+                or "groq",
+                "llm_routing_priority": "default",
+                "llm_allow_fallbacks": False,
+            }
         )
         output = {
             "id": uuid4().hex,
@@ -467,10 +574,12 @@ async def run(args):
             "warm": args.warm,
             "concurrency": args.concurrency,
             "configuration": config.model_dump(mode="json"),
-            "region": Settings().stt_region,
+            "region": settings.stt_region,
         }
         async with slots:
             try:
+                if args.mode == "pipeline":
+                    settings.validate_llm(config)
                 audio = load_audio(args.manifest.parent / scene["audio"])
                 if args.mode == "pipeline":
                     outcome = await pipeline_replay(scene, audio, config, warmup)
@@ -483,6 +592,10 @@ async def run(args):
                 output["error"] = str(exc)
             except Exception as exc:  # noqa: BLE001 - keep individual failed runs in the report
                 output["error"] = type(exc).__name__
+            if "error" in output:
+                output["rows"] = turn_rows(scene, 0, Onsets(), measurable=False)
+                for row in output["rows"]:
+                    row["outcome"] = "failed"
         return output
 
     records = await asyncio.gather(
@@ -502,9 +615,15 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
-    parser.add_argument("--mode", choices=("pipeline", "livekit"), default="pipeline")
+    parser.add_argument("--mode", choices=("pipeline", "livekit"), default="livekit")
     parser.add_argument("--app-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--preset", choices=("baseline", "eager", "both"), default="both")
+    parser.add_argument(
+        "--preset", choices=("baseline", "eager", "both", *TURN_PRESETS, "all"), default="both"
+    )
+    parser.add_argument(
+        "--upstream-provider",
+        help="Exact OpenRouter provider slug. Defaults to the config or groq.",
+    )
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--scene", action="append")

@@ -107,6 +107,7 @@ class SessionMetrics:
                 generation.setdefault(kind, event.at_ms)
             if kind == "llm.started":
                 generation["speculative"] = bool(event.data.get("speculative"))
+                generation["backend"] = event.data.get("backend")
                 row["mode"] = event.data.get("mode")
             if kind == "llm.usage":
                 generation["usage"] = event.data

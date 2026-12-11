@@ -4,12 +4,16 @@ export type Configuration = {
   eager_eot_threshold: number
   eot_threshold: number
   eot_timeout_ms: number
+  speculation_timeout_ms: number
   enable_silero_vad: boolean
   vad_confidence: number
   vad_start_secs: number
   vad_stop_secs: number
   vad_min_volume: number
   llm_model: string
+  llm_upstream_provider: string | null
+  llm_routing_priority: string
+  llm_allow_fallbacks: boolean
   llm_reasoning_effort: string
   llm_temperature: number
   llm_max_completion_tokens: number
@@ -29,6 +33,9 @@ export type Configuration = {
 
 export type Capabilities = {
   models: Record<string, string[]>
+  llm_backend: 'openrouter' | 'groq'
+  upstream_providers: string[]
+  turn_presets: Record<'conservative' | 'balanced' | 'aggressive', Pick<Configuration, 'eager_eot_threshold' | 'eot_threshold' | 'eot_timeout_ms'>>
   voices: string[]
   acknowledgements: string[]
   missing: string[]
@@ -101,7 +108,10 @@ export type Snapshot = {
   providers: Record<string, string>
   human_connected: boolean
   revision: number
-  configuration: Configuration
+  effective_revision: number | null
+  desired_revision: number
+  configuration: Configuration | null
+  desired_configuration: Configuration
   configuration_status: { state: string; revision: number; reason?: string }
   transcript: { speaker: 'human' | 'agent'; text: string; turn_id: string; interrupted?: boolean }[]
   partial: string

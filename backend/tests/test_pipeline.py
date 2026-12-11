@@ -33,7 +33,7 @@ from voice_platform.domain import (
 from voice_platform.pipeline import (
     AcknowledgementAudioFrame,
     ContextPolicy,
-    InstrumentedGroq,
+    InstrumentedOpenRouter,
     OutputCoordinator,
     ReasoningFilter,
     RunningPipeline,
@@ -50,7 +50,7 @@ def runtime_for(config):
     return ConversationRuntime(session, "test", Media(), settings(), None)
 
 
-class FakeGroq(InstrumentedGroq):
+class FakeOpenRouter(InstrumentedOpenRouter):
     def __init__(self, state):
         super().__init__(state, api_key="test")
         self.calls = []
@@ -88,7 +88,7 @@ async def eager_pipeline():
             )
         ),
     )
-    llm, probe = FakeGroq(state), Probe()
+    llm, probe = FakeOpenRouter(state), Probe()
     worker = PipelineWorker(Pipeline([user, ContextPolicy(state), llm, probe]))
     runner = WorkerRunner(handle_sigint=False, check_dangling_tasks=False)
     await runner.add_workers(worker)
@@ -197,7 +197,9 @@ def test_thinking_fragments_never_reach_spoken_text():
     assert "".join(reason.feed(part) for part in parts) == "Hello there."
 
 
-async def test_full_pipeline_publishes_only_committed_pcm(monkeypatch):
+@pytest.mark.parametrize("resolution", ["commit", "resumed", "mismatch", "disconnect", "teardown"])
+async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch, resolution):
+    from openai.types.chat import ChatCompletionChunk
     from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
     from pipecat.services.cartesia.tts import CartesiaTTSService
 
@@ -209,14 +211,39 @@ async def test_full_pipeline_publishes_only_committed_pcm(monkeypatch):
     transport = ReplayTransport(Onsets())
     submitted = []
     generated = []
+    flux = None
 
     async def online(self):
+        nonlocal flux
+        if isinstance(self, TaggedFlux):
+            flux = self
         await self._call_event_handler("on_connected")
 
-    async def infer(self, context):
+    async def chunks(self, context):
         generated.append(context.messages.copy())
-        await self._push_llm_text("The first sentence plays early. ")
-        await self._push_llm_text("The second sentence follows.")
+        count = len(generated)
+
+        async def stream():
+            for delta in (
+                {
+                    "reasoning": "separate hidden reasoning",
+                    "reasoning_details": [{"text": "hidden details"}],
+                },
+                {"content": "<th"},
+                {"content": "ink>inline hidden data</think>"},
+                {"content": f"Spoken answer {count}."},
+            ):
+                yield ChatCompletionChunk.model_validate(
+                    {
+                        "id": "test",
+                        "created": 0,
+                        "model": "openai/gpt-oss-20b",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": delta}],
+                    }
+                )
+
+        return stream()
 
     async def synthesize(self, text, context_id):
         submitted.append(text)
@@ -237,24 +264,57 @@ async def test_full_pipeline_publishes_only_committed_pcm(monkeypatch):
     monkeypatch.setattr(CartesiaTTSService, "_connect", online)
     monkeypatch.setattr(CartesiaTTSService, "run_tts", synthesize)
     monkeypatch.setattr(CartesiaTTSService, "flush_audio", flush)
-    monkeypatch.setattr(InstrumentedGroq, "_process_context", infer)
+    monkeypatch.setattr(InstrumentedOpenRouter, "get_chat_completions", chunks)
+    monkeypatch.setattr(InstrumentedOpenRouter, "verify_route", AsyncMock())
+    monkeypatch.setattr(AcknowledgementCache, "prepare", AsyncMock(return_value={}))
     handle = await build_pipeline(
         runtime, config, 1, [], AcknowledgementCache(), transport=transport
     )
+
+    async def event(name, content="", index=0):
+        await flux._handle_turn_info({"event": name, "transcript": content, "turn_index": index})
+
     try:
         await asyncio.wait_for(handle.ready(), 3)
-        await handle.worker.queue_frame(ProposedUserStartedSpeakingFrame())
-        await until(lambda: handle.state.turn is not None)
-        await handle.worker.queue_frame(prediction("tell me something"))
+        await event("StartOfTurn")
+        await event("EagerEndOfTurn", "tell me something")
         await until(lambda: len(generated) == 1)
-        await asyncio.sleep(0.04)
+        abandoned = handle.state.generation
+        await until(lambda: abandoned.first_text)
         assert not submitted and not transport.onsets.points
-        await confirm(handle.worker, "tell me something", handle.state)
+
+        if resolution == "teardown":
+            await handle.stop()
+            assert abandoned.cancelled
+            assert not submitted
+            return
+        if resolution == "resumed":
+            await event("TurnResumed")
+            await event("EndOfTurn", "tell me a longer story")
+        elif resolution == "disconnect":
+            stale_epoch = handle.state.stt_epoch
+            await flux._end_turn_cut_short()
+            await flux._handle_connection_established({"request_id": "new-connection"})
+            await event("StartOfTurn", index=1)
+            stale = ProposedUserStoppedSpeakingFrame()
+            stale.metadata["flux_epoch"] = stale_epoch
+            await flux.push_frame(stale)
+            await event("EndOfTurn", "old stream text", index=0)
+            await event("EndOfTurn", "new stream text", index=1)
+        elif resolution == "mismatch":
+            await event("EndOfTurn", "what is the weather")
+        else:
+            await event("EndOfTurn", "tell me something")
+
         await until(lambda: transport.onsets.points)
         await until(lambda: runtime.log.metrics.snapshot()["completed"] == 1)
-        assert len(generated) == 1
-        assert submitted[0] == "The first sentence plays early."
+        expected = 1 if resolution == "commit" else 2
+        assert len(generated) == expected
+        assert submitted == [f"Spoken answer {expected}."]
         assert transport.onsets.points[0][1] == "substantive"
+        if resolution == "disconnect":
+            assert generated[1][-1]["content"] == "new stream text"
+            assert all(line["text"] != "old stream text" for line in runtime.transcript)
     finally:
         await handle.stop()
 
@@ -304,3 +364,63 @@ async def test_cancelled_tts_context_cannot_publish_late_pcm():
         FrameDirection.DOWNSTREAM,
     )
     coordinator.push_frame.assert_not_called()
+
+
+async def test_openrouter_strict_provider_payload_excludes_reasoning():
+    from pipecat.services.openrouter.llm import OpenRouterLLMService
+
+    from voice_platform.pipeline import make_llm
+
+    config = SessionConfiguration(llm_upstream_provider="groq", llm_allow_fallbacks=False)
+    llm = make_llm(TurnState(runtime_for(config), config, 1))
+    try:
+        assert isinstance(llm, OpenRouterLLMService)
+        params = llm.build_chat_completion_params({"messages": [{"role": "user", "content": "hi"}]})
+        assert params["model"] == "openai/gpt-oss-20b"
+        assert params["max_tokens"] == 512
+        assert params["extra_body"]["provider"] == {
+            "order": ["groq"],
+            "only": ["groq"],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
+        assert params["extra_body"]["reasoning"] == {"effort": "low", "exclude": True}
+    finally:
+        await llm._client.close()
+
+
+async def test_delayed_openrouter_output_keeps_original_generation(eager_pipeline, monkeypatch):
+    worker, llm, probe, state = eager_pipeline
+    let_late_token_through = asyncio.Event()
+    late_worker = None
+
+    async def infer(context):
+        nonlocal late_worker
+        llm.calls.append(context.messages.copy())
+        if len(llm.calls) == 1:
+
+            async def late():
+                await let_late_token_through.wait()
+                await llm._push_llm_text("stale answer")
+
+            late_worker = asyncio.create_task(late())
+            await llm._push_llm_text("speculative answer")
+            await asyncio.Future()
+        else:
+            await llm._push_llm_text("fresh answer")
+
+    monkeypatch.setattr(llm, "_process_context", infer)
+    try:
+        await worker.queue_frame(prediction("partial"))
+        await until(lambda: late_worker is not None)
+        await worker.queue_frame(UserTurnResponseCancelFrame())
+        await until(lambda: state.generation.cancelled)
+        await confirm(worker, "finished", state)
+        await until(lambda: probe.texts == ["fresh answer"])
+        let_late_token_through.set()
+        await late_worker
+        assert probe.texts == ["fresh answer"]
+    finally:
+        if late_worker is not None and not late_worker.done():
+            late_worker.cancel()
+            await asyncio.gather(late_worker, return_exceptions=True)

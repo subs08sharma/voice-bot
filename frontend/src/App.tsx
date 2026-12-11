@@ -51,7 +51,7 @@ export function App() {
   const current = conversation.connection
   const status = session?.configuration_status
   const providerMissing = capabilities?.missing ?? []
-  const waiting = submitting || status?.state === 'pending' || status?.state === 'applying'
+  const waiting = submitting || status?.state === 'pending' || status?.state === 'applying' || status?.state === 'rolling_back'
   const who = conversation.active
   const connected = conversation.mediaState === 'connected'
   const perform = async (action: () => Promise<void>) => {
@@ -100,7 +100,7 @@ export function App() {
             </div>
           </div>
           <div className="transcript-heading"><h3>Transcript</h3>
-            {session && <small>Revision {session.revision} · {session.configuration.eager_enabled ? 'Eager' : 'Baseline'}</small>}
+            {session?.configuration && <small>Revision {session.effective_revision} · {session.configuration.eager_enabled ? 'Eager' : 'Baseline'}</small>}
           </div>
           <div className="transcript" aria-label="Conversation transcript" role="log" aria-live="polite">
             {!endText && !partial && <div className="empty">
@@ -133,14 +133,16 @@ export function App() {
           </div>
           {current && conversation.needsAudio && <div className="call-message"><button className="ghost" onClick={() => void conversation.resumeAudio()}>Enable audio playback</button></div>}
           {status && <div className="call-message" role="status">
-            Configuration {status.state} · revision {status.revision}{status.reason ? ` · ${status.reason}` : ''}
+            Configuration {status.state.replaceAll('_', ' ')} · revision {status.revision}
+            {session && session.desired_revision !== session.effective_revision && ` · desired r${session.desired_revision} · effective ${session.effective_revision === null ? 'pending' : `r${session.effective_revision}`}`}
+            {status.reason ? ` · ${status.reason}` : ''}
           </div>}
         </section>
         <Diagnostics snapshot={session} events={conversation.events} network={conversation.network} playbackEstimate={conversation.playbackEstimate} />
       </div>
       <footer className="footer">
         <span>{session ? `Session ${session.session_id.slice(0, 8)} · revision ${session.revision}` : 'No active session'}</span>
-        <span>{session ? Object.entries(session.providers).map(([name, state]) => `${name} ${state}`).join(' · ') : 'LiveKit · Flux · Groq · Cartesia'}</span>
+        <span>{session ? Object.entries(session.providers).map(([name, state]) => `${name} ${state}`).join(' · ') : `LiveKit · Flux · ${capabilities?.llm_backend === 'groq' ? 'Groq' : 'OpenRouter'} · Cartesia`}</span>
         {session && <span>{session.metrics.completed} turns · {session.metrics.requests} requests · {session.metrics.interruptions} interruptions</span>}
       </footer>
     </main>
