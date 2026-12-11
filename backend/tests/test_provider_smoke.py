@@ -4,17 +4,21 @@ import os
 import pytest
 
 from voice_platform.benchmark import MANIFEST, livekit_replay, load_audio, pipeline_replay
-from voice_platform.config import SessionConfiguration, SessionDefaults, Settings
+from voice_platform.config import SessionConfiguration, SessionDefaults, Settings, default_stt
 
 
 @pytest.mark.provider
+@pytest.mark.parametrize("stt_provider", ["cartesia", "deepgram"])
 @pytest.mark.parametrize("eager_enabled", [False, True])
-async def test_streamed_provider_response(eager_enabled):
+async def test_streamed_provider_response(eager_enabled, stt_provider):
     if os.getenv("VOICE_PROVIDER_SMOKE") != "1":
         pytest.skip("Set VOICE_PROVIDER_SMOKE=1 to authorize provider requests")
+    defaults = SessionDefaults()
+    stt = defaults.stt if defaults.stt.provider == stt_provider else default_stt(stt_provider)
     config = SessionConfiguration.model_validate(
         {
-            **SessionDefaults().model_dump(),
+            **defaults.model_dump(),
+            "stt": stt,
             "eager_enabled": eager_enabled,
             "enable_cached_acknowledgements": False,
         }

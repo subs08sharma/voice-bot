@@ -12,7 +12,7 @@ from typing import Protocol
 
 from livekit import api
 
-from .config import SessionConfiguration, Settings
+from .config import SessionConfiguration, Settings, STTProvider
 from .domain import (
     AgentDefinition,
     ConversationRoom,
@@ -249,6 +249,7 @@ class ConversationRuntime:
     async def _start_pipeline(
         self, config: SessionConfiguration, revision: int, history: History
     ) -> PipelineHandle:
+        self.providers.clear()
         handle = None
         try:
             async with asyncio.timeout(self.settings.provider_timeout_seconds):
@@ -378,7 +379,32 @@ class SessionManager:
         ) and config.tts_voice_id not in self.settings.voices(self.defaults):
             raise SessionError(422, "Choose a voice enabled for this deployment")
 
-    def _admit(self, client: str):
+    def _check_stt_capacity(
+        self, provider: STTProvider, current: ConversationRuntime | None = None
+    ):
+        missing = self.settings.missing_stt(provider)
+        if missing:
+            raise SessionError(503, f"{provider.title()} STT requires {missing[0]} on the server")
+        rooms = sum(
+            runtime is not current
+            and (
+                runtime.desired_configuration.stt.provider == provider
+                or (
+                    runtime.configuration is not None
+                    and runtime.configuration.stt.provider == provider
+                )
+            )
+            for runtime in self.allocator.sessions.values()
+        )
+        if rooms >= self.settings.stt_limit(provider):
+            raise SessionError(503, f"All {provider.title()} transcription slots are busy")
+
+    def configure(self, runtime: ConversationRuntime, config: SessionConfiguration, expected: int):
+        self.validate(config)
+        self._check_stt_capacity(config.stt.provider, current=runtime)
+        return runtime.stage(config, expected)
+
+    def _admit(self, client: str, provider: STTProvider):
         now = time.monotonic()
         while self.created and now - self.created[0][0] >= 60:
             self.created.popleft()
@@ -388,13 +414,14 @@ class SessionManager:
             >= self.settings.session_creations_per_minute_per_ip
         ):
             raise SessionError(429, "Session creation rate limit reached. Try again in a minute.")
-        if self.closed or len(self.allocator.sessions) >= self.settings.max_concurrent_sessions:
+        if self.closed or len(self.allocator.sessions) >= self.settings.room_limit:
             raise SessionError(503, "All voice sessions are busy. Try again shortly.")
+        self._check_stt_capacity(provider)
         self.created.append((now, client))
 
     async def create(self, client: str, config: SessionConfiguration) -> Payload:
         self.validate(config)
-        self._admit(client)
+        self._admit(client, config.stt.provider)
         session_id = secrets.token_urlsafe(18)
         capability = secrets.token_urlsafe(32)
         human = Participant(f"human-{session_id}", "human", "You")

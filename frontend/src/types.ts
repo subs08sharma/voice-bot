@@ -1,9 +1,30 @@
-export type Configuration = {
-  stt_model: string
-  eager_enabled: boolean
+export type CartesiaSTT = {
+  provider: 'cartesia'
+  model: 'ink-2'
+  turn_start_threshold: number
+  turn_eager_end_threshold: number
+  turn_end_threshold: number
+  turn_end_timeout_ms: number
+}
+
+export type DeepgramSTT = {
+  provider: 'deepgram'
+  model: 'flux-general-en' | 'flux-general-multi'
   eager_eot_threshold: number
   eot_threshold: number
   eot_timeout_ms: number
+}
+
+type STTOption<T> = {
+  defaults: T
+  presets: Record<string, Omit<T, 'provider' | 'model'>>
+  missing: string[]
+  stream_limit: number
+}
+
+export type Configuration = {
+  stt: CartesiaSTT | DeepgramSTT
+  eager_enabled: boolean
   speculation_timeout_ms: number
   enable_silero_vad: boolean
   vad_confidence: number
@@ -35,7 +56,8 @@ export type Capabilities = {
   models: Record<string, string[]>
   llm_backend: 'openrouter' | 'groq'
   upstream_providers: string[]
-  turn_presets: Record<'conservative' | 'balanced' | 'aggressive', Pick<Configuration, 'eager_eot_threshold' | 'eot_threshold' | 'eot_timeout_ms'>>
+  stt_providers: { cartesia: STTOption<CartesiaSTT>; deepgram: STTOption<DeepgramSTT> }
+  room_limit: number
   voices: string[]
   acknowledgements: string[]
   missing: string[]
@@ -75,6 +97,7 @@ export type Turn = {
   generations: Record<string, Record<string, unknown>>
   outcome?: string
   mode?: 'baseline' | 'eager'
+  stt_provider?: Configuration['stt']['provider']
   speech_end_source?: string
   server_ms: number | null
   confirmed_to_publish_ms: number | null

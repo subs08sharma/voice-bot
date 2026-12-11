@@ -13,22 +13,19 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     EagerTranscriptionFrame,
-    InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMTextFrame,
     MetricsFrame,
     OutputAudioRawFrame,
-    ProposedUserStartedSpeakingFrame,
-    ProposedUserStoppedSpeakingFrame,
-    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
     UserAudioRawFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserTurnResponseCancelFrame,
+    VADUserStartedSpeakingFrame,
 )
 from pipecat.metrics.metrics import LLMUsageMetricsData
 from pipecat.pipeline.pipeline import Pipeline
@@ -40,7 +37,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.cartesia.tts import CartesiaTTSService, GenerationConfig
-from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.openrouter.llm import OpenRouterLLMService
 from pipecat.services.tts_service import TextAggregationMode
@@ -50,9 +46,10 @@ from pipecat.turns.user_stop.eager_match_policy import ExactMatch
 from pipecat.turns.user_turn_strategies import EagerUserTurnStrategies, ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from .config import FLUX_HOSTS, SessionConfiguration
+from .config import SessionConfiguration
 from .domain import ConversationTurn, GenerationIdentity
 from .sessions import ConversationRuntime, History
+from .stt import STTTurnBoundaryFrame, make_stt
 
 
 @dataclass(slots=True)
@@ -86,6 +83,7 @@ class TurnState:
         self.contexts: OrderedDict[str, Generation] = OrderedDict()
         self.confirmed_turns: deque[str] = deque(maxlen=16)
         self.stt_epoch = 0
+        self.stt_draining = False
         self.accept_input = True
         self.ack: OutputCoordinator | None = None
 
@@ -192,132 +190,10 @@ class TurnState:
     def idle(self):
         return (
             not self.open_turn
+            and not self.stt_draining
             and self.output_drained.is_set()
             and time.monotonic() - self.last_transition > 0.25
         )
-
-
-class TaggedFlux(DeepgramFluxSTTService):
-    def __init__(self, state: TurnState, **kwargs):
-        self.state = state
-        self.samples = 0
-        self.turn_index: int | None = None
-        self.stream_open = False
-        self.event_epoch = ContextVar("flux_event_epoch", default=None)
-        self.receive_socket = ContextVar("flux_receive_socket", default=None)
-        self.audio_clock: deque[tuple[int, int, float]] = deque(maxlen=400)
-        super().__init__(**kwargs)
-
-    async def _transport_send_audio(self, audio):
-        start = self.samples
-        self.samples += len(audio) // 2
-        self.audio_clock.append((start, self.samples, time.monotonic() * 1000))
-        await super()._transport_send_audio(audio)
-
-    async def _handle_connection_established(self, data):
-        await self._end_turn_cut_short()
-        self.stream_open = True
-        self.samples = 0
-        self.audio_clock.clear()
-        await super()._handle_connection_established(data)
-
-    async def _receive_messages(self):
-        token = self.receive_socket.set(self._get_websocket())
-        try:
-            await super()._receive_messages()
-        finally:
-            self.receive_socket.reset(token)
-
-    async def _process_message(self, message):
-        socket = self.receive_socket.get()
-        if socket is None or socket is self._websocket:
-            await super()._process_message(message)
-
-    async def _handle_turn_info(self, data):
-        index = data.get("turn_index")
-        if data.get("event") == "StartOfTurn":
-            self.turn_index = index
-        elif self.turn_index is None or index != self.turn_index:
-            return
-        token = self.event_epoch.set(self.state.stt_epoch)
-        try:
-            await self._dispatch_turn_info(data)
-        finally:
-            self.event_epoch.reset(token)
-
-    async def _dispatch_turn_info(self, data):
-        event = data.get("event")
-        text = (data.get("transcript") or "")[:4000]
-        if event == "StartOfTurn":
-            self.state.start()
-            self.state.emit("flux.start", human=True)
-        elif event == "Update":
-            self.state.runtime.partial = text
-            self.state.emit("flux.update", human=True, data={"text": text})
-        elif event == "EagerEndOfTurn":
-            self.state.start()
-            self.state.emit("flux.eager", human=True, data={"text": text})
-        elif event == "TurnResumed":
-            self.state.cancel_reason = "speech_resumed"
-            self.state.cancel(speculation_only=True)
-            self.state.emit("flux.resumed", human=True)
-        elif event == "EndOfTurn":
-            self.state.start()
-            words = data.get("words") or []
-            if words and isinstance(words[-1].get("end"), (int, float)):
-                offset = words[-1]["end"] * self.sample_rate
-                for first, last, at in reversed(self.audio_clock):
-                    if first <= offset <= last:
-                        self.state.emit(
-                            "speech.end_estimated",
-                            at_ms=at - (last - offset) * 1000 / self.sample_rate,
-                            data={"source": "flux_word_end_at_stt_input"},
-                            human=True,
-                        )
-                        break
-            self.state.emit("flux.end", human=True, data={"trigger": data.get("trigger")})
-            self.state.cancel_reason = "transcript_changed"
-            self.state.finish_user(text)
-            self.turn_index = None
-        await super()._handle_turn_info({**data, "transcript": text})
-
-    async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
-        epoch = self.event_epoch.get()
-        if epoch is not None and isinstance(
-            frame,
-            (
-                EagerTranscriptionFrame,
-                InterimTranscriptionFrame,
-                TranscriptionFrame,
-                ProposedUserStartedSpeakingFrame,
-                ProposedUserStoppedSpeakingFrame,
-                UserTurnResponseCancelFrame,
-            ),
-        ):
-            frame.metadata["flux_epoch"] = epoch
-        await super().push_frame(frame, direction)
-
-    async def _end_turn_cut_short(self):
-        if not (self.stream_open or self.turn_index is not None or self.state.open_turn):
-            return
-        self.stream_open = False
-        was_speaking = self._user_is_speaking
-        self.turn_index = None
-        self.state.stt_epoch += 1
-        self.state.confirmed_turns.clear()
-        self.state.cancel_reason = "stt_disconnected"
-        self.state.cancel(speculation_only=True)
-        await self._cancel_eager_end_of_turn()
-        if self._user_is_speaking or self.state.open_turn:
-            self.state.open_turn = False
-            self.state.runtime.partial = ""
-            self.state.emit("turn.aborted", data={"reason": "stt_disconnected"})
-        # Preserve Pipecat's terminal stop signal while dropping unconfirmed text.
-        self._turn_transcript = ""
-        await super()._end_turn_cut_short()
-        if not was_speaking and self.state.turn is not None:
-            # An old EOT may already be queued and will be dropped by the epoch check.
-            await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
 
 class InputPolicy(FrameProcessor):
@@ -334,7 +210,7 @@ class InputPolicy(FrameProcessor):
             and (frame.user_id != self.state.runtime.human.id or not self.state.accept_input)
         ):
             return
-        epoch = frame.metadata.get("flux_epoch")
+        epoch = frame.metadata.get("stt_epoch")
         if not self.before_stt and epoch is not None and epoch != self.state.stt_epoch:
             return
         if (
@@ -408,7 +284,7 @@ class VoiceLLMInstrumentation:
                 turn_id = frame.metadata.get("voice_turn")
                 if (
                     not turn_id
-                    or frame.metadata.get("flux_epoch") != self.state.stt_epoch
+                    or frame.metadata.get("stt_epoch") != self.state.stt_epoch
                     or (not frame.speculation and turn_id not in self.state.confirmed_turns)
                 ):
                     return
@@ -422,7 +298,7 @@ class VoiceLLMInstrumentation:
                     self.request_context.reset(token)
                 return
             elif isinstance(frame, UserTurnResponseCancelFrame):
-                epoch = frame.metadata.get("flux_epoch")
+                epoch = frame.metadata.get("stt_epoch")
                 if epoch is not None and epoch != self.state.stt_epoch:
                     return
                 self.state.cancel(speculation_only=True)
@@ -577,13 +453,20 @@ class ContextPolicy(FrameProcessor):
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
-        if direction is FrameDirection.DOWNSTREAM and isinstance(frame, UserStartedSpeakingFrame):
-            self.state.start()
+        if isinstance(frame, STTTurnBoundaryFrame):
+            frame.processed.set()
+            return
+        if (
+            direction is FrameDirection.DOWNSTREAM
+            and isinstance(frame, VADUserStartedSpeakingFrame)
+            and not self.state.stt_draining
+        ):
+            self.state.speech_started_at_ms = time.monotonic() * 1000
         if isinstance(frame, LLMContextFrame) and direction is FrameDirection.DOWNSTREAM:
-            if self.state.turn is None:
+            if self.state.stt_draining or self.state.turn is None:
                 return
             frame.metadata["voice_turn"] = self.state.turn.id
-            frame.metadata["flux_epoch"] = self.state.stt_epoch
+            frame.metadata["stt_epoch"] = self.state.stt_epoch
             if not self.state.config.enable_interruption and not self.state.output_drained.is_set():
                 try:
                     await asyncio.wait_for(
@@ -914,21 +797,7 @@ async def build_pipeline(
                 audio_out_10ms_chunks=2,
             ),
         )
-    stt = TaggedFlux(
-        state,
-        api_key=settings.deepgram_api_key.get_secret_value(),
-        sample_rate=settings.stt_sample_rate,
-        url=f"wss://{FLUX_HOSTS[settings.stt_region]}/v2/listen",
-        enable_eager_end_of_turn=config.eager_enabled,
-        should_interrupt=config.enable_interruption,
-        mip_opt_out=True,
-        settings=DeepgramFluxSTTService.Settings(
-            model=config.stt_model,
-            eager_eot_threshold=config.eager_eot_threshold if config.eager_enabled else None,
-            eot_threshold=config.eot_threshold,
-            eot_timeout_ms=config.eot_timeout_ms,
-        ),
-    )
+    stt = make_stt(state)
     llm = make_llm(state)
     tts = InstrumentedCartesia(
         state,
@@ -1049,7 +918,11 @@ async def build_pipeline(
         )
 
     readiness = [started]
-    for name, service in (("livekit", transport), ("deepgram", stt), ("cartesia", tts)):
+    for name, service in (
+        ("livekit", transport),
+        (f"{config.stt.provider}_stt", stt),
+        ("cartesia_tts", tts),
+    ):
         ready = asyncio.Event()
         readiness.append(ready)
 

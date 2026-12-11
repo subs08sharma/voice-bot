@@ -18,10 +18,11 @@ export function Diagnostics({ snapshot, events, network, playbackEstimate }: { s
   const metrics = snapshot?.metrics
   const percentile = metrics?.server
   const eventOrigin = events[0]?.at_ms ?? 0
+  const stt = turn?.stt_provider ?? snapshot?.configuration?.stt.provider
   return <aside className="panel diagnostics">
     <div className="panel-heading"><Activity size={17} /><h2>Live diagnostics</h2><span className="heading-extra">SERVER</span></div>
     <div className="kpis">
-      <div className="kpi important"><span>Speech end → publish</span><strong>{ms(turn?.server_ms)}</strong><small>Estimated speech end</small></div>
+      <div className="kpi important"><span>Speech end → publish</span><strong>{ms(turn?.server_ms)}</strong><small>{stt === 'cartesia' ? 'Ink-2 has no word timings' : 'Estimated speech end'}</small></div>
       <div className="kpi"><span>Final EOT → publish</span><strong>{ms(turn?.confirmed_to_publish_ms)}</strong><small>Server clock</small></div>
       <div className="kpi"><span>Eager lead</span><strong>{ms(turn?.eager_lead_ms)}</strong><small>{metrics ? `${metrics.commits}/${metrics.attempts} committed` : 'Awaiting generation'}</small></div>
       <div className="kpi"><span>Cartesia TTFA</span><strong>{ms(turn?.tts_ms)}</strong><small>Submit → first PCM</small></div>

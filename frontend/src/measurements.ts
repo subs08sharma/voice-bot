@@ -20,7 +20,7 @@ export function timeline(turn: Turn): { origin: number; extent: number; spans: S
     }
   }
   const times = turn.times
-  add('Flux detection', times['speech.end_estimated'], times['flux.end'], 'stt')
+  add(turn.stt_provider === 'cartesia' ? 'Ink-2 detection' : 'Flux detection', times['speech.end_estimated'], times['stt.end'], 'stt')
   for (const gen of Object.values(turn.generations)) {
     const start = gen['llm.started']
     const finish = gen['llm.completed'] ?? gen['speculation.cancelled'] ?? gen['llm.first_speakable']
@@ -29,7 +29,7 @@ export function timeline(turn: Turn): { origin: number; extent: number; spans: S
       gen.speculative ? 'eager' : 'llm')
     add('Cartesia', gen['tts.submitted'], gen['tts.audio'], 'tts')
   }
-  if (typeof times['flux.end'] === 'number') add('Final EOT', times['flux.end'], times['flux.end'], 'marker')
+  if (typeof times['stt.end'] === 'number') add('Final EOT', times['stt.end'], times['stt.end'], 'marker')
   if (typeof times['output.published'] === 'number') add('Published', times['output.published'], times['output.published'], 'marker')
   const origin = spans.length ? Math.min(...spans.map(span => span.start)) : 0
   const extent = spans.length ? Math.max(1, Math.max(...spans.map(span => span.end)) - origin) : 1

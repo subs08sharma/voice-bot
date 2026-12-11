@@ -23,7 +23,15 @@ from pipecat.transports.base_transport import BaseTransport, TransportParams
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from .config import TURN_PRESETS, SessionConfiguration, SessionDefaults, Settings
+from .config import (
+    LEGACY_FLUX_FIELDS,
+    TURN_PRESETS,
+    SessionConfiguration,
+    SessionDefaults,
+    Settings,
+    STTConfiguration,
+    default_stt,
+)
 from .domain import AgentDefinition, ConversationRoom, ConversationSession, Participant
 from .pipeline import AcknowledgementAudioFrame, AcknowledgementCache, build_pipeline
 from .sessions import ConversationRuntime, LiveKitMedia
@@ -111,10 +119,20 @@ def load_audio(path: Path) -> bytes:
         return file.readframes(file.getnframes())
 
 
-async def paced_replay(audio: bytes, publish):
+def stt_timeout_seconds(stt: STTConfiguration) -> float:
+    timeout = stt.turn_end_timeout_ms if stt.provider == "cartesia" else stt.eot_timeout_ms
+    return timeout / 1000
+
+
+def observation_tail(scene, stt_timeout: float) -> float:
+    return max(scene.get("tail_seconds", 2.5), stt_timeout + 3)
+
+
+async def paced_replay(audio: bytes, publish, *, silence_seconds: float = 0):
     anchor = time.monotonic()
     worst_slip = 0.0
-    for offset in range(0, len(audio), FRAME * 2):
+    total_bytes = len(audio) + round(silence_seconds * RATE) * 2
+    for offset in range(0, total_bytes, FRAME * 2):
         due = anchor + offset / (RATE * 2)
         await asyncio.sleep(max(0, due - time.monotonic()))
         worst_slip = max(worst_slip, time.monotonic() - due)
@@ -166,7 +184,7 @@ def turn_rows(scene, anchor, onsets, *, measurable: bool):
 
 def trial_counts(scene, events):
     expected = len(scene["turns"])
-    endings = sum(event["type"] == "flux.end" for event in events)
+    endings = sum(event["type"] == "stt.end" for event in events)
     requests = [event for event in events if event["type"] == "llm.started"]
     return {
         "observed_endings": endings,
@@ -204,7 +222,7 @@ def transcript_error(scene, events):
     }
 
 
-async def pipeline_replay(scene, audio, config, warmup):
+async def pipeline_replay(scene, audio, config, warmup, *, tail_seconds=None):
     settings = Settings()
     missing = [name for name in settings.missing(config) if not name.startswith("LIVEKIT")]
     if missing:
@@ -222,7 +240,12 @@ async def pipeline_replay(scene, audio, config, warmup):
     onsets = Onsets()
     transport = ReplayTransport(onsets)
     started = time.monotonic()
-    async with asyncio.timeout(settings.provider_timeout_seconds + 10):
+    if tail_seconds is None:
+        tail_seconds = observation_tail(scene, stt_timeout_seconds(config.stt))
+    replay_duration = len(audio) / (RATE * 2) + tail_seconds
+    if warmup:
+        replay_duration += len(warmup) / (RATE * 2) + tail_seconds + 10
+    async with asyncio.timeout(settings.provider_timeout_seconds + replay_duration + 2):
         handle = await build_pipeline(
             runtime, config, 1, [], AcknowledgementCache(), transport=transport
         )
@@ -236,13 +259,12 @@ async def pipeline_replay(scene, audio, config, warmup):
                 )
 
             if warmup:
-                await paced_replay(warmup, publish)
+                await paced_replay(warmup, publish, silence_seconds=tail_seconds)
                 async with asyncio.timeout(10):
                     while not (handle.idle and onsets.points):
                         await asyncio.sleep(0.1)
             cursor = runtime.log.seq
-            anchor, slip = await paced_replay(audio, publish)
-            await asyncio.sleep(scene.get("tail_seconds", 2.5))
+            anchor, slip = await paced_replay(audio, publish, silence_seconds=tail_seconds)
             events = runtime.log.after(cursor)
             premature_eot = sum(
                 any(
@@ -252,7 +274,7 @@ async def pipeline_replay(scene, audio, config, warmup):
                     for turn in scene["turns"]
                 )
                 for event in events
-                if event["type"] == "flux.end"
+                if event["type"] == "stt.end"
             )
             return {
                 "rows": turn_rows(scene, anchor, onsets, measurable=True),
@@ -270,8 +292,10 @@ async def pipeline_replay(scene, audio, config, warmup):
             await handle.stop()
 
 
-async def livekit_replay(scene, audio, config, warmup, base_url):
+async def livekit_replay(scene, audio, config, warmup, base_url, *, tail_seconds=None):
     onsets = Onsets()
+    if tail_seconds is None:
+        tail_seconds = observation_tail(scene, stt_timeout_seconds(config.stt))
     room = rtc.Room()
     tasks = set()
     events = {}
@@ -350,7 +374,7 @@ async def livekit_replay(scene, audio, config, warmup, base_url):
                 await source.capture_frame(rtc.AudioFrame(data, RATE, 1, FRAME))
 
             if warmup:
-                await paced_replay(warmup, publish)
+                await paced_replay(warmup, publish, silence_seconds=tail_seconds)
                 async with asyncio.timeout(10):
                     while True:
                         state = await http.get(url, headers=headers)
@@ -360,8 +384,7 @@ async def livekit_replay(scene, audio, config, warmup, base_url):
                             break
                         await asyncio.sleep(0.15)
             cursor = snapshot["cursor"]
-            anchor, slip = await paced_replay(audio, publish)
-            await asyncio.sleep(scene.get("tail_seconds", 2.5))
+            anchor, slip = await paced_replay(audio, publish, silence_seconds=tail_seconds)
             status = await http.get(url, headers=headers)
             status.raise_for_status()
             end_cursor = status.json()["cursor"]
@@ -417,6 +440,9 @@ def write_reports(output: Path, records: list[dict]):
                         "run": run["id"],
                         "scene": run["scene"],
                         "preset": run["preset"],
+                        "stt_provider": run.get("stt_provider"),
+                        "stt_model": run.get("stt_model"),
+                        "observation_tail_seconds": run.get("observation_tail_seconds"),
                         "mode": run["mode"],
                         "warm": run["warm"],
                     }
@@ -459,6 +485,8 @@ def write_reports(output: Path, records: list[dict]):
         aggregates.append(
             {
                 "preset": preset,
+                "stt_provider": runs[0].get("stt_provider"),
+                "stt_model": runs[0].get("stt_model"),
                 "runs": len(runs),
                 "errors": errors,
                 "expected_responses": len(matched),
@@ -544,19 +572,28 @@ async def run(args):
         raise ValueError("Choose a scene ID from the manifest")
     baseline = SessionDefaults().model_dump()
     if args.config:
-        baseline.update(json.loads(args.config.read_text()))
-    presets = {"both": ("baseline", "eager"), "all": ("baseline", *TURN_PRESETS)}.get(
+        exported = json.loads(args.config.read_text())
+        if "stt" not in exported and LEGACY_FLUX_FIELDS.keys() & exported.keys():
+            baseline.pop("stt")
+        baseline.update(exported)
+    baseline = SessionConfiguration.model_validate(baseline).model_dump()
+    if args.stt_provider and args.stt_provider != baseline["stt"]["provider"]:
+        baseline["stt"] = default_stt(args.stt_provider).model_dump()
+    provider = baseline["stt"]["provider"]
+    provider_presets = TURN_PRESETS[provider]
+    if (
+        args.preset not in ("baseline", "eager", "both", "all")
+        and args.preset not in provider_presets
+    ):
+        raise ValueError(f"{args.preset} is not a {provider.title()} turn preset")
+    presets = {"both": ("baseline", "eager"), "all": ("baseline", *provider_presets)}.get(
         args.preset, (args.preset,)
     )
-    settings = Settings()
-    slots = asyncio.Semaphore(args.concurrency)
-    warmup = load_audio(args.manifest.parent / manifest["warmup"]) if args.warm else None
-
-    async def measure(scene, preset, iteration):
-        config = SessionConfiguration.model_validate(
+    configurations = {
+        preset: SessionConfiguration.model_validate(
             {
                 **baseline,
-                **TURN_PRESETS.get(preset, {}),
+                "stt": {**baseline["stt"], **provider_presets.get(preset, {})},
                 "eager_enabled": preset != "baseline",
                 "llm_upstream_provider": args.upstream_provider
                 or baseline["llm_upstream_provider"]
@@ -565,6 +602,22 @@ async def run(args):
                 "llm_allow_fallbacks": False,
             }
         )
+        for preset in presets
+    }
+    longest_timeout = max(stt_timeout_seconds(config.stt) for config in configurations.values())
+    settings = Settings()
+    if args.mode == "pipeline":
+        limit = min(settings.room_limit, settings.stt_limit(provider))
+        if args.concurrency > limit:
+            raise ValueError(
+                f"Pipeline concurrency exceeds the configured {provider.title()} and Sonic budget of {limit}"
+            )
+    slots = asyncio.Semaphore(args.concurrency)
+    warmup = load_audio(args.manifest.parent / manifest["warmup"]) if args.warm else None
+
+    async def measure(scene, preset, iteration):
+        tail_seconds = observation_tail(scene, longest_timeout)
+        config = configurations[preset]
         output = {
             "id": uuid4().hex,
             "preset": preset,
@@ -574,7 +627,12 @@ async def run(args):
             "warm": args.warm,
             "concurrency": args.concurrency,
             "configuration": config.model_dump(mode="json"),
-            "region": settings.stt_region,
+            "stt_provider": provider,
+            "stt_model": config.stt.model,
+            "observation_tail_seconds": tail_seconds,
+            "region": settings.stt_region
+            if args.mode == "pipeline" and provider == "deepgram"
+            else None,
         }
         async with slots:
             try:
@@ -582,9 +640,13 @@ async def run(args):
                     settings.validate_llm(config)
                 audio = load_audio(args.manifest.parent / scene["audio"])
                 if args.mode == "pipeline":
-                    outcome = await pipeline_replay(scene, audio, config, warmup)
+                    outcome = await pipeline_replay(
+                        scene, audio, config, warmup, tail_seconds=tail_seconds
+                    )
                 else:
-                    outcome = await livekit_replay(scene, audio, config, warmup, args.app_url)
+                    outcome = await livekit_replay(
+                        scene, audio, config, warmup, args.app_url, tail_seconds=tail_seconds
+                    )
                 output.update(outcome)
             except httpx.HTTPStatusError as exc:
                 output["error"] = f"HTTP {exc.response.status_code}"
@@ -618,7 +680,18 @@ def main():
     parser.add_argument("--mode", choices=("pipeline", "livekit"), default="livekit")
     parser.add_argument("--app-url", default="http://127.0.0.1:8000")
     parser.add_argument(
-        "--preset", choices=("baseline", "eager", "both", *TURN_PRESETS, "all"), default="both"
+        "--stt-provider", choices=tuple(TURN_PRESETS), help="Override the configured STT provider"
+    )
+    parser.add_argument(
+        "--preset",
+        choices=(
+            "baseline",
+            "eager",
+            "both",
+            "all",
+            *dict.fromkeys(preset for presets in TURN_PRESETS.values() for preset in presets),
+        ),
+        default="both",
     )
     parser.add_argument(
         "--upstream-provider",
@@ -631,10 +704,13 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--output", type=Path, default=Path("../benchmarks/reports"))
     args = parser.parse_args()
-    if not 1 <= args.concurrency <= 5 or not 1 <= args.repeat <= 20:
-        parser.error("Concurrency must be 1–5 and repeat must be 1–20")
+    if not 1 <= args.concurrency <= 20 or not 1 <= args.repeat <= 20:
+        parser.error("Concurrency and repeat must be 1–20")
     logger.disable("pipecat")
-    raise SystemExit(asyncio.run(run(args)))
+    try:
+        raise SystemExit(asyncio.run(run(args)))
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

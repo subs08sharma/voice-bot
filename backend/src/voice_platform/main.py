@@ -13,7 +13,15 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import MODELS, PHRASES, TURN_PRESETS, SessionConfiguration, SessionDefaults, Settings
+from .config import (
+    MODELS,
+    PHRASES,
+    TURN_PRESETS,
+    SessionConfiguration,
+    SessionDefaults,
+    Settings,
+    default_stt,
+)
 from .pipeline import AcknowledgementCache, build_pipeline
 from .sessions import LiveKitMedia, SessionError, SessionManager
 
@@ -142,11 +150,22 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             "upstream_providers": settings.openrouter_providers
             if settings.llm_backend == "openrouter"
             else (),
-            "turn_presets": TURN_PRESETS,
+            "stt_providers": {
+                provider: {
+                    "defaults": (
+                        defaults.stt if defaults.stt.provider == provider else default_stt(provider)
+                    ).model_dump(),
+                    "presets": presets,
+                    "missing": settings.missing_stt(provider),
+                    "stream_limit": settings.stt_limit(provider),
+                }
+                for provider, presets in TURN_PRESETS.items()
+            },
             "voices": settings.voices(defaults),
             "acknowledgements": PHRASES,
             "modes": ["direct"],
-            "missing": missing,
+            "missing": settings.missing_shared(defaults),
+            "room_limit": settings.room_limit,
             "metrics": settings.enable_metrics,
             "events": settings.enable_event_stream,
             "stt_region": settings.stt_region,
@@ -161,11 +180,13 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
         body = body or CreateSession()
         if body.mode != "direct":
             raise SessionError(422, "Group conversation is unavailable")
-        if missing:
-            raise SessionError(503, "Configure " + ", ".join(missing) + " on the server")
+        config = body.configuration or defaults
+        required = settings.missing(config)
+        if required:
+            raise SessionError(503, "Configure " + ", ".join(required) + " on the server")
         try:
             result = await manager.create(
-                request.client.host if request.client else "unknown", body.configuration or defaults
+                request.client.host if request.client else "unknown", config
             )
         except SessionError:
             raise
@@ -187,13 +208,12 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     ):
         runtime = manager.get(session_id, capability(authorization))
         try:
-            manager.validate(body.configuration)
+            return manager.configure(runtime, body.configuration, body.expected_revision)
         except SessionError:
             runtime.emit(
                 "configuration.status", data={"state": "rejected", "revision": runtime.revision}
             )
             raise
-        return runtime.stage(body.configuration, body.expected_revision)
 
     @app.post("/api/sessions/{session_id}/reset", status_code=202)
     async def reset(session_id: str, body: ResetRequest, authorization: Authorization = ""):

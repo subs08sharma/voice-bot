@@ -1,6 +1,6 @@
 # Latency and metrics
 
-Each server event carries a monotonic millisecond timestamp, sequence number, revision and relevant session, participant, turn and generation identities. The waterfall uses one server time axis. A provider word end is mapped to a recently submitted STT input frame to estimate speech end. Clock domains for WebRTC receiver and server events remain independent.
+Each server event carries a monotonic millisecond timestamp, sequence number, revision and relevant session, participant, turn and generation identities. The waterfall uses one server time axis. Both STT providers report final EOT receipt. Flux word timings allow an estimated speech end at the STT input. Ink-2 supplies cumulative transcripts without word timestamps, so live server intervals beginning at estimated speech end are N/A with Ink-2. Confirmation-to-publication, browser onset estimates and annotated replay latency remain available. Clock domains for WebRTC receiver and server events remain independent.
 
 | Metric | Start and endpoint |
 | --- | --- |
@@ -13,7 +13,7 @@ Each server event carries a monotonic millisecond timestamp, sequence number, re
 | Cartesia TTFA | First TTS call → first matching PCM frame received by the Cartesia adapter |
 | Cartesia real-time factor | Synthesis interval from first submission to provider completion, divided by generated PCM duration |
 | Server response | Mapped speech end → first substantive PCM accepted by LiveKit |
-| Confirmed to publish | Flux final EOT receipt → first substantive PCM accepted by LiveKit |
+| Confirmed to publish | STT final EOT receipt → first substantive PCM accepted by LiveKit |
 | Acknowledgement | Estimated speech end → first cached acknowledgement PCM accepted by transport |
 | Server output stop | New user speech-start detection → native bot-stopped frame when associated with the interrupted attempt |
 | Harness response | Annotated end of fixture speech → first detected substantive PCM at pipeline output or LiveKit receiver |

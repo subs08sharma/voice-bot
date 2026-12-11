@@ -1,26 +1,46 @@
 # Configuration
 
-Copy `.env.example` for local settings. Server-only values include API credentials, enabled voices and models, regional endpoint and application limits. `GET /api/config/defaults` returns the editable defaults. `GET /api/config/capabilities` returns the active allowlists and the JSON Schema of the complete per-session config.
+Copy `.env.example` for local settings. Server-only values include credentials, enabled voices and models, the optional Deepgram region and application limits. `GET /api/config/defaults` returns the editable defaults. `GET /api/config/capabilities` returns provider availability, provider-specific defaults and presets, stream limits, allowlists and the per-session JSON Schema.
 
 | Area | Defaults and constraints |
 | --- | --- |
-| Flux | English with the Balanced preset. Eager .30–.90, final .50–.99, eager ≤ final, timeout 500–60,000 ms. Final 1.0 belongs to explicit forced-turn applications. Multilingual is selectable. |
-| Pipecat speculation | 5000 ms by default. The timeout withdraws an unresolved eager prediction, leaving any eventual Flux confirmation eligible for normal inference. |
+| Speech recognition | Cartesia Ink-2, 16 kHz mono PCM, eagerness on and the Cartesia Balanced profile. Deepgram Flux is selectable when its key is configured. |
+| Pipecat speculation | 5000 ms by default. This timer starts at the eager prediction and withdraws unresolved speculation. A later confirmed turn can still start ordinary inference. |
 | Silero | Off. Supports confidence, minimum volume, speech-start and speech-stop timing. |
 | OpenRouter | `openai/gpt-oss-20b`, low reasoning, .4 temperature, 512 completion tokens, 12 history turns. Completion cap 64–1024, prompt cap 4000 characters, history 1–30 turns. GPT-OSS accepts low, medium and high. The optional Qwen model also supports none and default. Reasoning is excluded from Chat Completions output. |
-| Cartesia | Sonic 3.6, environment-selected voice, English, 1×, sentence aggregation with zero provider buffer. Speed .6–1.5. Token aggregation requires positive managed buffering up to 5000 ms. |
+| Speech synthesis | Cartesia Sonic 3.6, environment-selected voice, English, 1×, sentence aggregation with zero provider buffer. Speed .6–1.5. Token aggregation requires positive managed buffering up to 5000 ms. |
 | Acknowledgements | Off, 600 ms when enabled. Select one or more of the four approved English phrases. Delay 200–2500 ms. |
-| Admission | Five rooms, 15 minutes maximum, two minutes idle. One session capability per browser instance. |
+| Admission | Five configured rooms, capped at two by the default Sonic budget. Fifteen minutes maximum and two minutes idle. One session capability per browser instance. |
 
-A PATCH sends the full config and expected effective revision. The runtime accepts one desired revision at a time and exposes desired and effective settings separately. The first effective revision appears after the provider connections open and a bounded LLM route probe succeeds. A short Cartesia synthesis verifies the voice and is cached by settings. The audio input remains paused while a replacement is being activated. Reset explicitly cancels an active turn and clears history on successful restart. A rejected activation restores the previous confirmed settings, including the desired revision, and exposes the rollback outcome. Flux's pinned adapter has no public application-level success acknowledgement for midstream updates, so revisions use a visible idle reconnect. Eager enable or disable replaces the turn strategy with it.
+A PATCH sends the full config and expected effective revision. The runtime accepts one desired revision at a time and exposes desired and effective settings separately. A provider, threshold or eager-mode change waits for a safe idle boundary and reconnects the pipeline. The effective revision advances after the selected STT stream confirms its connection, the other provider connections open, and the bounded LLM route probe succeeds. A short Cartesia synthesis verifies the voice and is cached by settings. Audio input pauses during replacement. Reset explicitly cancels an active turn and clears history on successful restart. A rejected activation restores the previous confirmed configuration and exposes the rollback outcome.
 
-| Eager preset | Eager threshold | Final threshold | Flux EOT timeout |
+## Speech recognition
+
+The typed `stt` object selects its schema through `stt.provider`. For application defaults, set `STT__PROVIDER` and use only that provider's nested variables. Baseline waits for turn confirmation before generating. Ink-2 can still send an eager prediction event in Baseline, which the native turn strategy ignores. Eager mode uses the prediction to start speculative generation. A provider's turn-detection preset sets its own numeric values and enables eagerness. Restore Defaults resets the draft. Export saves the draft.
+
+### Cartesia Ink-2
+
+Cartesia's turn thresholds represent separate probabilities for speech start, eager end and final end. Allowed ranges are .50–.90, .30–.80 and .05–.50 respectively, with start > eager end > final end. The timeout is 640–11,200 ms measured from the most recent new transcript text, or turn start when no new text has arrived. The fields are `turn_start_threshold`, `turn_eager_end_threshold`, `turn_end_threshold` and `turn_end_timeout_ms` under `stt`. [Cartesia turn detection](https://docs.cartesia.ai/use-the-api/stt/turns)
+
+| Ink-2 preset | Start | Eager end | Final end | No-new-text timeout |
+| --- | ---: | ---: | ---: | ---: |
+| Responsive | .70 | .60 | .40 | 4500 ms |
+| Balanced (default) | .80 | .60 | .30 | 5600 ms |
+| Patient | .80 | .30 | .10 | 8000 ms |
+
+### Deepgram Flux
+
+Set `DEEPGRAM_API_KEY` to make Flux available. To make it the server default, set `STT__PROVIDER=deepgram` and `STT__MODEL=flux-general-en` or `flux-general-multi`. Use `STT__EAGER_EOT_THRESHOLD`, `STT__EOT_THRESHOLD` and `STT__EOT_TIMEOUT_MS` for overrides. Eager confidence supports .30–.90, final .50–.99, eager ≤ final, and the Flux silence timeout supports 500–60,000 ms. Set `STT_REGION` for the deployment's Flux endpoint. [Deepgram Flux configuration](https://developers.deepgram.com/docs/flux/configuration)
+
+| Flux preset | Eager threshold | Final threshold | Flux silence timeout |
 | --- | ---: | ---: | ---: |
 | Conservative | .50 | .85 | 2000 ms |
-| Balanced (default) | .40 | .70 | 1000 ms |
+| Balanced | .40 | .70 | 1000 ms |
 | Aggressive | .30 | .60 | 500 ms |
 
-Baseline and Eager toggle only eagerness. The three named presets set only the Flux thresholds and timeout, and enable eagerness. Restore Defaults resets the draft. Export saves the draft.
+## Provider capacity
+
+`CARTESIA_STT_CONCURRENCY` and `CARTESIA_TTS_CONCURRENCY` default to Cartesia's Free-tier limits of eight STT streams and two active speech-synthesis requests. One Ink-2 socket occupies one STT slot. Each admitted room reserves one slot of the shared Sonic budget, including rooms using Flux. `DEEPGRAM_STT_CONCURRENCY` defaults to five and should be set to the available Flux stream allocation. The effective global limit is the lower of `MAX_CONCURRENT_SESSIONS` and the Sonic budget, with the selected STT budget checked independently. A pending STT switch reserves capacity against both providers until it applies or rolls back. Set these budgets to your account limits after subtracting capacity reserved for other clients. [Cartesia concurrency limits](https://docs.cartesia.ai/use-the-api/concurrency-limits-and-timeouts)
 
 ## OpenRouter routing
 

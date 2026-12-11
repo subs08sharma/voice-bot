@@ -1,10 +1,10 @@
 # Voice AI Playground
 
-A real-time, one-human-to-one-agent conversation playground for comparing baseline Flux turn detection with eager OpenRouter inference. LiveKit Cloud carries microphone and agent audio. FastAPI manages sessions and streams diagnostic events to a React browser client.
+A real-time, one-human-to-one-agent conversation playground for comparing baseline and eager OpenRouter inference. Cartesia Ink-2 is the default speech recognizer, and Deepgram Flux is selectable. LiveKit Cloud carries microphone and agent audio. FastAPI manages sessions and streams diagnostics to a React browser client.
 
 ## Quick start
 
-Install Python 3.12, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js 22. Copy the example environment file to `.env` in the repository root. Supply the LiveKit Cloud URL, API key and secret, a Deepgram API key, an OpenRouter API key, a Cartesia API key and an accessible Cartesia voice ID. The default model is `openai/gpt-oss-20b` and the default Flux preset is Balanced. Existing deployments should set `OPENROUTER_API_KEY` and update any old threshold overrides in `.env` to adopt Balanced.
+Install Python 3.12, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js 22. Copy the example environment file to `.env` in the repository root. Supply the LiveKit Cloud URL, API key and secret, an OpenRouter API key, a Cartesia API key and an accessible Cartesia voice ID. One Cartesia key serves Ink-2 and Sonic. Supply `DEEPGRAM_API_KEY` only to enable Flux. The default configuration uses Ink-2 Balanced and `openai/gpt-oss-20b`.
 
 ```sh
 cp .env.example .env

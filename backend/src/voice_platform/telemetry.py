@@ -86,7 +86,7 @@ class SessionMetrics:
         elif kind == "llm.usage":
             self.usage_tokens += int(event.data.get("total_tokens") or 0)
         if not event.turn_id or not kind.startswith(
-            ("speech.", "flux.", "llm.", "speculation.", "tts.", "output.", "ack.", "turn.")
+            ("speech.", "stt.", "llm.", "speculation.", "tts.", "output.", "ack.", "turn.")
         ):
             return
         if event.turn_id not in self.turns and len(self.turns) >= 100:
@@ -96,8 +96,11 @@ class SessionMetrics:
             {"id": event.turn_id, "revision": event.revision, "times": {}, "generations": {}},
         )
         times = row["times"]
-        if kind not in ("flux.update", "llm.text", "tts.text"):
+        if kind not in ("stt.update", "llm.text", "tts.text"):
             times.setdefault(kind, event.at_ms)
+        if kind == "stt.start":
+            row["stt_provider"] = event.data.get("provider")
+            row["stt_model"] = event.data.get("model")
         if event.generation_id:
             generations = row["generations"]
             if event.generation_id not in generations and len(generations) >= 20:
@@ -128,9 +131,9 @@ class SessionMetrics:
             times.get("speech.end_estimated"), times.get("output.published")
         )
         row["confirmed_to_publish_ms"] = duration(
-            times.get("flux.end"), times.get("output.published")
+            times.get("stt.end"), times.get("output.published")
         )
-        row["eot_ms"] = duration(times.get("speech.end_estimated"), times.get("flux.end"))
+        row["eot_ms"] = duration(times.get("speech.end_estimated"), times.get("stt.end"))
         row["llm_ttfb_ms"] = duration(selected.get("llm.started"), selected.get("llm.first_byte"))
         row["llm_first_speakable_ms"] = duration(
             selected.get("llm.started"), selected.get("llm.first_speakable")
@@ -155,7 +158,7 @@ class SessionMetrics:
             else None
         )
         row["eager_lead_ms"] = (
-            duration(selected.get("llm.started"), times.get("flux.end"))
+            duration(selected.get("llm.started"), times.get("stt.end"))
             if selected.get("speculative")
             else None
         )

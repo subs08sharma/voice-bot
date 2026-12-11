@@ -50,7 +50,9 @@ export function App() {
   const session = conversation.snapshot
   const current = conversation.connection
   const status = session?.configuration_status
-  const providerMissing = capabilities?.missing ?? []
+  const providerMissing = capabilities
+    ? [...new Set([...capabilities.missing, ...capabilities.stt_providers[draft?.stt.provider ?? 'cartesia'].missing])]
+    : []
   const waiting = submitting || status?.state === 'pending' || status?.state === 'applying' || status?.state === 'rolling_back'
   const who = conversation.active
   const connected = conversation.mediaState === 'connected'
@@ -142,7 +144,7 @@ export function App() {
       </div>
       <footer className="footer">
         <span>{session ? `Session ${session.session_id.slice(0, 8)} · revision ${session.revision}` : 'No active session'}</span>
-        <span>{session ? Object.entries(session.providers).map(([name, state]) => `${name} ${state}`).join(' · ') : `LiveKit · Flux · ${capabilities?.llm_backend === 'groq' ? 'Groq' : 'OpenRouter'} · Cartesia`}</span>
+        <span>{session ? Object.entries(session.providers).map(([name, state]) => `${name} ${state}`).join(' · ') : `LiveKit · ${draft?.stt.provider === 'deepgram' ? 'Flux' : 'Ink-2'} · ${capabilities?.llm_backend === 'groq' ? 'Groq' : 'OpenRouter'} · Sonic`}</span>
         {session && <span>{session.metrics.completed} turns · {session.metrics.requests} requests · {session.metrics.interruptions} interruptions</span>}
       </footer>
     </main>

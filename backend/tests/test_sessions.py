@@ -2,8 +2,14 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from voice_platform.config import SessionConfiguration, Settings
+from voice_platform.config import (
+    CARTESIA_TURN_PRESETS,
+    CartesiaSTTConfiguration,
+    SessionConfiguration,
+    Settings,
+)
 from voice_platform.main import create_app
 from voice_platform.sessions import SessionError, SessionManager
 
@@ -109,13 +115,21 @@ async def test_revision_waits_then_applies_and_failing_update_rolls_back():
         initial = pipelines.handles[runtime.session.id]
         initial.messages.append({"role": "user", "content": "keep me"})
         initial.idle = False
-        second = config.model_copy(update={"eager_enabled": False})
+        second = config.model_copy(
+            update={
+                "eager_enabled": False,
+                "stt": CartesiaSTTConfiguration(**CARTESIA_TURN_PRESETS["responsive"]),
+            }
+        )
         assert runtime.stage(second, 1)["state"] == "pending"
         await asyncio.sleep(0.25)
         assert runtime.revision == 1
+        assert runtime.configuration.stt == config.stt
+        assert runtime.desired_configuration.stt == second.stt
         initial.idle = True
         await until(lambda: runtime.revision == 2)
         assert initial.stopped
+        assert runtime.configuration.stt == second.stt
         assert pipelines.handles[runtime.session.id].messages == initial.messages
         with pytest.raises(SessionError, match="already pending"):
             runtime.stage(config, 1)
@@ -228,5 +242,55 @@ async def test_requested_revision_remains_pending_until_provider_confirms():
         replacement_ready.set()
         await until(lambda: runtime.configuration_status["state"] == "applied")
         assert runtime.revision == 2
+    finally:
+        await manager.shutdown()
+
+
+def test_cartesia_default_readiness_and_provider_specific_admission():
+    config = SessionConfiguration(tts_voice_id="test")
+    cfg = settings().model_copy(update={"deepgram_api_key": SecretStr("")})
+    with TestClient(create_app(cfg, config, Media(), Pipelines())) as client:
+        assert client.get("/ready").status_code == 200
+        caps = client.get("/api/config/capabilities").json()
+        assert (
+            caps["stt_providers"]["cartesia"]["presets"]["balanced"]["turn_end_timeout_ms"] == 5600
+        )
+        assert caps["stt_providers"]["deepgram"]["missing"] == ["DEEPGRAM_API_KEY"]
+        assert client.post("/api/sessions").status_code == 201
+        request = config.model_dump() | {"stt": {"provider": "deepgram"}}
+        response = client.post("/api/sessions", json={"configuration": request})
+        assert response.status_code == 503
+        assert "DEEPGRAM_API_KEY" in response.json()["detail"]
+
+
+async def test_room_and_stt_slots_stay_reserved_during_provider_switch():
+    from voice_platform.config import DeepgramSTTConfiguration
+
+    media, pipelines = Media(), Pipelines()
+    config = SessionConfiguration(tts_voice_id="test")
+    deepgram = config.model_copy(update={"stt": DeepgramSTTConfiguration()})
+    manager = SessionManager(
+        settings(
+            cartesia_tts_concurrency=2, cartesia_stt_concurrency=1, deepgram_stt_concurrency=1
+        ),
+        config,
+        media,
+        pipelines,
+    )
+    first = await manager.create("local", config)
+    runtime = manager.get(first["session_id"], first["capability"])
+    try:
+        await until(lambda: runtime.state == "active")
+        pipelines.handles[runtime.session.id].idle = False
+        manager.configure(runtime, deepgram, 1)
+        with pytest.raises(SessionError, match="Deepgram transcription slots"):
+            await manager.create("local", deepgram)
+        with pytest.raises(SessionError, match="Cartesia transcription slots"):
+            await manager.create("local", config)
+        pipelines.handles[runtime.session.id].idle = True
+        await until(lambda: runtime.revision == 2)
+        await manager.create("local", config)
+        with pytest.raises(SessionError, match="All voice sessions"):
+            await manager.create("local", deepgram)
     finally:
         await manager.shutdown()

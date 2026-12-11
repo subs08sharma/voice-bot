@@ -1,6 +1,6 @@
 import { Download, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import type { ReactNode } from 'react'
-import type { Capabilities, Configuration } from './types'
+import type { Capabilities, Configuration, DeepgramSTT } from './types'
 
 export function ConfigurationPanel({ value, defaults, capabilities, update, live, apply, applying }:
   { value: Configuration; defaults: Configuration; capabilities: Capabilities; update: (value: Configuration) => void;
@@ -21,6 +21,12 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       {Object.entries(options).map(([id, text]) => <option value={id} key={id}>{text}</option>)}
     </select></label>
   const options = (entries: string[]) => Object.fromEntries(entries.map(entry => [entry, entry]))
+  const stt = value.stt
+  const sttOptions = capabilities.stt_providers[stt.provider]
+  const sttNumber = (label: string, current: number, change: (next: number) => void,
+    min: number, max: number, step = 1) =>
+    <label className="number-row">{label}<input type="number" min={min} max={max} step={step}
+      value={current} onChange={event => change(Number(event.target.value))} /></label>
   const section = (title: string, children: ReactNode, open = false) =>
     <details open={open || undefined}><summary>{title}</summary><div className="config-fields">{children}</div></details>
 
@@ -38,21 +44,38 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
     <div className="preset-buttons" role="group" aria-label="Experiment presets">
       <button type="button" aria-pressed={!value.eager_enabled} onClick={() => set('eager_enabled', false)}>Baseline</button>
       <button type="button" aria-pressed={value.eager_enabled} onClick={() => set('eager_enabled', true)}>Eager</button>
-      {(Object.keys(capabilities.turn_presets) as (keyof Capabilities['turn_presets'])[]).map(name => {
-        const preset = capabilities.turn_presets[name]
+      {Object.entries(sttOptions.presets).map(([name, preset]) => {
+        const fields = new Map(Object.entries(stt))
         return <button type="button" key={name} aria-pressed={value.eager_enabled &&
-          value.eager_eot_threshold === preset.eager_eot_threshold && value.eot_threshold === preset.eot_threshold &&
-          value.eot_timeout_ms === preset.eot_timeout_ms} onClick={() => update({ ...value, ...preset, eager_enabled: true })}>
+          Object.entries(preset).every(([key, score]) => fields.get(key) === score)}
+          onClick={() => update({ ...value, stt: { ...stt, ...preset }, eager_enabled: true })}>
           {name[0].toUpperCase() + name.slice(1)}
         </button>
       })}
     </div>
     {section('Turn detection', <>
-      {select('Flux model', 'stt_model', { 'flux-general-en': 'Flux · English', 'flux-general-multi': 'Flux · Multilingual' })}
+      <label className="select-row">Speech-to-text provider<select value={stt.provider}
+        onChange={event => set('stt', capabilities.stt_providers[event.target.value as Configuration['stt']['provider']].defaults)}>
+        <option value="cartesia">Cartesia Ink-2</option>
+        <option value="deepgram" disabled={capabilities.stt_providers.deepgram.missing.length > 0}>
+          Deepgram Flux{capabilities.stt_providers.deepgram.missing.length > 0 ? ' · key required' : ''}
+        </option>
+      </select></label>
       {toggle('Eager execution', 'eager_enabled')}
-      {value.eager_enabled && number('Eager threshold', 'eager_eot_threshold', 0.3, 0.9, 0.01)}
-      {number('Final threshold', 'eot_threshold', 0.5, 0.99, 0.01)}
-      {number('EOT timeout (ms)', 'eot_timeout_ms', 500, 60000)}
+      {stt.provider === 'cartesia' ? <>
+        {sttNumber('Turn start threshold', stt.turn_start_threshold, next => set('stt', { ...stt, turn_start_threshold: next }), 0.5, 0.9, 0.01)}
+        {sttNumber('Eager end threshold', stt.turn_eager_end_threshold, next => set('stt', { ...stt, turn_eager_end_threshold: next }), 0.3, 0.8, 0.01)}
+        {sttNumber('Turn end threshold', stt.turn_end_threshold, next => set('stt', { ...stt, turn_end_threshold: next }), 0.05, 0.5, 0.01)}
+        {sttNumber('No new text timeout (ms)', stt.turn_end_timeout_ms, next => set('stt', { ...stt, turn_end_timeout_ms: next }), 640, 11200)}
+      </> : <>
+        <label className="select-row">Flux model<select value={stt.model}
+          onChange={event => set('stt', { ...stt, model: event.target.value as DeepgramSTT['model'] })}>
+          <option value="flux-general-en">English</option><option value="flux-general-multi">Multilingual</option>
+        </select></label>
+        {value.eager_enabled && sttNumber('Eager EOT confidence', stt.eager_eot_threshold, next => set('stt', { ...stt, eager_eot_threshold: next }), 0.3, 0.9, 0.01)}
+        {sttNumber('Final EOT confidence', stt.eot_threshold, next => set('stt', { ...stt, eot_threshold: next }), 0.5, 0.99, 0.01)}
+        {sttNumber('Silence timeout (ms)', stt.eot_timeout_ms, next => set('stt', { ...stt, eot_timeout_ms: next }), 500, 60000)}
+      </>}
       {value.eager_enabled && number('Speculation timeout (ms)', 'speculation_timeout_ms', 500, 60000)}
       {toggle('Silero VAD', 'enable_silero_vad')}
       {value.enable_silero_vad && <>

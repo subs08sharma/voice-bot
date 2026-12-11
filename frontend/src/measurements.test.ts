@@ -10,7 +10,7 @@ test('event replay deduplicates and sorts by server sequence', () => {
 
 test('waterfall places speculative inference before final EOT and uses one origin', () => {
   const turn = {
-    times: { 'speech.end_estimated': 100, 'flux.end': 300, 'output.published': 460 },
+    times: { 'speech.end_estimated': 100, 'stt.end': 300, 'output.published': 460 },
     generations: { generation: { speculative: true, 'llm.started': 190, 'llm.completed': 420,
       'tts.submitted': 350, 'tts.audio': 440 } },
   } as unknown as Turn

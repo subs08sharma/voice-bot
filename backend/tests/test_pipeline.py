@@ -101,8 +101,8 @@ async def eager_pipeline():
     handle = RunningPipeline(worker, runner, context, state, [started])
     await handle.ready()
     try:
+        state.start()
         await worker.queue_frame(ProposedUserStartedSpeakingFrame())
-        await until(lambda: state.turn is not None)
         yield worker, llm, probe, state
     finally:
         await handle.stop()
@@ -197,27 +197,48 @@ def test_thinking_fragments_never_reach_spoken_text():
     assert "".join(reason.feed(part) for part in parts) == "Hello there."
 
 
-@pytest.mark.parametrize("resolution", ["commit", "resumed", "mismatch", "disconnect", "teardown"])
-async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch, resolution):
+@pytest.mark.parametrize("provider", ["cartesia", "deepgram"])
+@pytest.mark.parametrize(
+    "resolution",
+    ["baseline", "commit", "resumed", "mismatch", "disconnect", "disconnect_partial", "teardown"],
+)
+async def test_openrouter_pipeline_synthesizes_only_committed_answer(
+    monkeypatch, resolution, provider
+):
     from openai.types.chat import ChatCompletionChunk
     from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
     from pipecat.services.cartesia.tts import CartesiaTTSService
 
     from voice_platform.benchmark import Onsets, ReplayTransport
-    from voice_platform.pipeline import AcknowledgementCache, TaggedFlux, build_pipeline
+    from voice_platform.config import default_stt
+    from voice_platform.pipeline import AcknowledgementCache, build_pipeline
+    from voice_platform.stt import TaggedCartesia, TaggedFlux
 
-    config = SessionConfiguration(tts_voice_id="test")
+    config = SessionConfiguration(
+        tts_voice_id="test", stt=default_stt(provider), eager_enabled=resolution != "baseline"
+    )
     runtime = runtime_for(config)
     transport = ReplayTransport(Onsets())
     submitted = []
     generated = []
-    flux = None
+    stt = None
 
     async def online(self):
-        nonlocal flux
-        if isinstance(self, TaggedFlux):
-            flux = self
+        nonlocal stt
+        if isinstance(self, (TaggedCartesia, TaggedFlux)):
+            stt = self
+            await reconnect()
         await self._call_event_handler("on_connected")
+
+    async def reconnect():
+        if provider == "cartesia":
+            await stt._handle_message({"type": "connected", "request_id": "test"})
+        else:
+            await stt._handle_connection_established({"request_id": "test"})
+
+    async def closed_messages():
+        for message in ():
+            yield message
 
     async def chunks(self, context):
         generated.append(context.messages.copy())
@@ -260,6 +281,7 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch
             await self.append_to_audio_context(context_id, TTSStoppedFrame(context_id))
             await self.remove_audio_context(context_id)
 
+    monkeypatch.setattr(TaggedCartesia, "_connect", online)
     monkeypatch.setattr(TaggedFlux, "_connect", online)
     monkeypatch.setattr(CartesiaTTSService, "_connect", online)
     monkeypatch.setattr(CartesiaTTSService, "run_tts", synthesize)
@@ -272,15 +294,31 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch
     )
 
     async def event(name, content="", index=0):
-        await flux._handle_turn_info({"event": name, "transcript": content, "turn_index": index})
+        if provider == "cartesia":
+            cartesia_events = {
+                "StartOfTurn": "turn.start",
+                "Update": "turn.update",
+                "EagerEndOfTurn": "turn.eager_end",
+                "TurnResumed": "turn.resume",
+                "EndOfTurn": "turn.end",
+            }
+            await stt._handle_message({"type": cartesia_events[name], "transcript": content})
+        else:
+            await stt._handle_turn_info({"event": name, "transcript": content, "turn_index": index})
 
     try:
         await asyncio.wait_for(handle.ready(), 3)
         await event("StartOfTurn")
-        await event("EagerEndOfTurn", "tell me something")
-        await until(lambda: len(generated) == 1)
-        abandoned = handle.state.generation
-        await until(lambda: abandoned.first_text)
+        await event("Update", "uncommitted prefix")
+        assert runtime.partial == "uncommitted prefix"
+        abandoned = None
+        if resolution == "baseline":
+            await event("EagerEndOfTurn", "tell me something")
+        elif resolution != "disconnect_partial":
+            await event("EagerEndOfTurn", "tell me something")
+            await until(lambda: len(generated) == 1)
+            abandoned = handle.state.generation
+            await until(lambda: abandoned.first_text)
         assert not submitted and not transport.onsets.points
 
         if resolution == "teardown":
@@ -291,15 +329,35 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch
         if resolution == "resumed":
             await event("TurnResumed")
             await event("EndOfTurn", "tell me a longer story")
-        elif resolution == "disconnect":
+        elif resolution in ("disconnect", "disconnect_partial"):
             stale_epoch = handle.state.stt_epoch
-            await flux._end_turn_cut_short()
-            await flux._handle_connection_established({"request_id": "new-connection"})
+            # A confirmed fake socket closes before it sends a final turn.
+            # Exercise the pinned adapter's receive-loop cleanup.
+            with monkeypatch.context() as wire:
+                socket = AsyncMock()
+                socket.__aiter__.side_effect = closed_messages
+                wire.setattr(stt, "_websocket", socket)
+                await stt._receive_messages()
+            assert runtime.partial == ""
+            assert not runtime.transcript
+            if abandoned is not None:
+                assert abandoned.cancelled
+                assert any(
+                    event.type == "speculation.cancelled"
+                    and event.data["reason"] == "stt_disconnected"
+                    for event in runtime.log.events
+                )
+            assert any(event.type == "turn.aborted" for event in runtime.log.events)
+
+            await reconnect()
             await event("StartOfTurn", index=1)
-            stale = ProposedUserStoppedSpeakingFrame()
-            stale.metadata["flux_epoch"] = stale_epoch
-            await flux.push_frame(stale)
-            await event("EndOfTurn", "old stream text", index=0)
+            stale_transcript = TranscriptionFrame(
+                text="old stream text", user_id="human", timestamp="", finalized=True
+            )
+            stale_stop = ProposedUserStoppedSpeakingFrame()
+            for frame in (stale_transcript, stale_stop):
+                frame.metadata["stt_epoch"] = stale_epoch
+                await stt.push_frame(frame)
             await event("EndOfTurn", "new stream text", index=1)
         elif resolution == "mismatch":
             await event("EndOfTurn", "what is the weather")
@@ -308,13 +366,16 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(monkeypatch
 
         await until(lambda: transport.onsets.points)
         await until(lambda: runtime.log.metrics.snapshot()["completed"] == 1)
-        expected = 1 if resolution == "commit" else 2
+        expected = 1 if resolution in ("baseline", "commit", "disconnect_partial") else 2
         assert len(generated) == expected
         assert submitted == [f"Spoken answer {expected}."]
         assert transport.onsets.points[0][1] == "substantive"
-        if resolution == "disconnect":
-            assert generated[1][-1]["content"] == "new stream text"
-            assert all(line["text"] != "old stream text" for line in runtime.transcript)
+        if resolution in ("disconnect", "disconnect_partial"):
+            assert generated[-1] == [{"role": "user", "content": "new stream text"}]
+            assert all(
+                line["text"] not in ("old stream text", "uncommitted prefix")
+                for line in runtime.transcript
+            )
     finally:
         await handle.stop()
 
@@ -337,6 +398,7 @@ async def test_native_barge_in_rejects_late_committed_text(eager_pipeline):
     await confirm(worker, "first", state)
     await until(lambda: bool(probe.texts))
     first = state.generation
+    state.start()
     await worker.queue_frame(ProposedUserStartedSpeakingFrame())
     await until(lambda: first.cancelled)
     await llm._push_llm_text("late old text")
