@@ -1,6 +1,6 @@
 # Voice AI Playground
 
-A real-time, one-human-to-one-agent conversation playground for comparing baseline and eager OpenRouter inference. Cartesia Ink-2 is the default speech recognizer, and Deepgram Flux is selectable. LiveKit Cloud carries microphone and agent audio. FastAPI manages sessions and streams diagnostics to a React browser client.
+A real-time voice playground for direct calls and group conversations with one AI agent. Cartesia Ink-2 is the default recognizer, with Deepgram Flux available when configured. LiveKit Cloud carries audio, FastAPI owns room state, and React provides configuration and diagnostics for baseline and eager execution.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ npm test
 npm run build
 ```
 
-From the root, `docker compose up --build` serves the compiled UI and API together at `http://localhost:8000`. The replay CLI uses LiveKit by default and requires the running application. Use `--mode pipeline` for a transport-free run. Both modes pin one OpenRouter upstream and disable fallback. Benchmark calls consume provider usage. See [Benchmarking](docs/benchmarking.md) for the manifest, expected reports and opt-in provider smoke test.
+From the root, `docker compose up --build` serves the compiled UI and API together at `http://localhost:8000`. The replay CLI uses LiveKit by default and requires the running application. Use `--mode pipeline` for a transport-free run. The direct replay modes pin an OpenRouter upstream and disable fallback. Group replay uses its configured route. Benchmark calls consume provider usage. See [Benchmarking](docs/benchmarking.md) for the manifest, expected reports and opt-in provider smoke test.
 
 ## Repository
 
@@ -55,7 +55,7 @@ From the root, `docker compose up --build` serves the compiled UI and API togeth
 | `infrastructure/` | Optional HTTPS proxy |
 | `docs/` | Implementation, operations and extension references |
 
-[Architecture](docs/architecture.md) · [Conversation lifecycle](docs/conversation-lifecycle.md) · [Configuration](docs/configuration.md) · [Metrics](docs/latency-and-metrics.md) · [Deployment](docs/deployment.md) · [Extensibility](docs/extensibility.md) · [Decisions](docs/decisions.md) · [Limitations](docs/limitations.md)
+See the [engineering documentation](docs/README.md) for architecture, API contracts, benchmarks, and operations.
 
 The 500 ms meaningful-response target is an experiment goal. Use comparable measured run outputs for any performance claim.
 

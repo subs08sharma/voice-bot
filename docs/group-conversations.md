@@ -26,7 +26,7 @@ flowchart LR
 
 The agent reuses the Pipecat LiveKit room and output transport. Pipecat 1.18.0 can emit participant-tagged audio. Its public audio callbacks lack the publication SID, so the group adapter reads supported microphone publications through the SDK's bounded `AudioStream` API. It keys track readers by participant and publication and awaits teardown before opening replacement provider streams. LiveKit resamples each reader independently to mono 16 kHz. Each reader has its own Pipecat STT worker and optional Silero analyzer. The shared Cartesia and Flux adapters normalize events at the provider boundary. A participant's native interruption and turn frames stay inside their perception worker. Background queue pressure can degrade and restart that participant's stream. Other participants continue.
 
-The coordinator processes events in queue arrival order. Each event carries its room, participant, stream epoch, turn identity where applicable, monotonic timestamp, per-stream sequence, and configuration revision. Stream epochs advance on track replacement and confirmed STT reconnect. The coordinator rejects stale epochs, repeated sequence numbers, and turn events with missing or mismatched open turns. Agent controls are ordered independently from provider I/O. Configuration and reset hand off ownership to a fresh pipeline after the current one stops.
+The coordinator processes events in queue arrival order. Each event carries its room, participant, stream epoch, turn identity where applicable, monotonic timestamp, per-stream sequence, and configuration revision. Stream epochs advance on track replacement and confirmed STT reconnect. The coordinator rejects stale epochs, repeated sequence numbers, and turn events with missing or mismatched open turns. The 256-entry queue reserves 16 positions beyond the participant admission threshold for agent and classifier events. Affected streams invalidate their open state when participant events are dropped. Agent controls are ordered independently from provider I/O. Configuration and reset hand off ownership to a fresh pipeline after the current one stops.
 
 The coordinator commits every final human utterance, including human-to-human speech. Entries capture display name, stable identity, turn, timing, and room event sequence. Overlap is visible as concurrent turns. The commit order describes coordinator observation and can differ from acoustic speech order. Partials and eager predictions live in stream state. Agent history keeps generated text, synthesized text, and estimated delivered speech separately. LLM history uses a bounded recent slice and only renders delivered assistant text. Roster names and transcripts travel as conversation data. Group-specific system instructions define speaker labels, references, and concise participation.
 
@@ -34,7 +34,7 @@ The coordinator commits every final human utterance, including human-to-human sp
 
 | Policy | Eligible turns |
 | --- | --- |
-| Explicit | Vocative name or alias, or an authenticated **Address agent** action for the current or next completed utterance |
+| Explicit | Vocative name or alias, or an authenticated **Address agent** action for the current or next completed utterance within 12 seconds |
 | Contextual (default) | Explicit requests and clear follow-ups from the recently answered participant |
 | Open | Explicit and contextual requests plus suitable questions to the room |
 

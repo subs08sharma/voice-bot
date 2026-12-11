@@ -10,9 +10,11 @@ Copy `.env.example` for local settings. Server-only values include credentials, 
 | OpenRouter | `openai/gpt-oss-20b`, low reasoning, .4 temperature, 512 completion tokens, 12 history turns. Completion cap 64–1024, prompt cap 4000 characters, history 1–30 turns. GPT-OSS accepts low, medium and high. The optional Qwen model also supports none and default. Reasoning is excluded from Chat Completions output. |
 | Speech synthesis | Cartesia Sonic 3.6, environment-selected voice, English, 1×, sentence aggregation with zero provider buffer. Speed .6–1.5. Token aggregation requires positive managed buffering up to 5000 ms. |
 | Acknowledgements | Off, 600 ms when enabled. Select one or more of the four approved English phrases. Delay 200–2500 ms. |
-| Admission | Five configured rooms, capped at two by the default Sonic budget. Fifteen minutes maximum and two minutes idle. One session capability per browser instance. |
+| Admission | Five configured rooms, capped at two by the default Sonic budget. Twelve human reservations across rooms and up to four humans per group. |
 
-A PATCH sends the full config and expected effective revision. The runtime accepts one desired revision at a time and exposes desired and effective settings separately. A provider, threshold or eager-mode change waits for a safe idle boundary and reconnects the pipeline. The effective revision advances after the selected STT stream confirms its connection, the other provider connections open, and the bounded LLM route probe succeeds. A short Cartesia synthesis verifies the voice and is cached by settings. Audio input pauses during replacement. Reset explicitly cancels an active turn and clears history on successful restart. A rejected activation restores the previous confirmed configuration and exposes the rollback outcome.
+A PATCH sends the full config and expected room revision. The runtime accepts one desired revision at a time and exposes desired and effective settings separately. A normal change waits for a safe idle boundary and reconnects the pipeline. Direct readiness waits for STT, LiveKit, Sonic, and the bounded LLM route probe. Group readiness checks the shared agent pipeline, then each participating STT stream confirms its revision individually. A short Cartesia synthesis verifies the voice on a cache miss. Reset can interrupt an active turn and clears history on successful restart. A failed activation attempts to restore the previous confirmed configuration and exposes the rollback outcome.
+
+`history_turns` controls the recent context slice. Direct prompts retain up to twice that many conversation messages. Group prompts retain up to twice that many spoken history entries before room roster and request metadata are appended.
 
 ## Speech recognition
 
@@ -40,7 +42,7 @@ Set `DEEPGRAM_API_KEY` to make Flux available. To make it the server default, se
 
 ## Provider capacity
 
-`CARTESIA_STT_CONCURRENCY` and `CARTESIA_TTS_CONCURRENCY` default to Cartesia's Free-tier limits of eight STT streams and two active speech-synthesis requests. One Ink-2 socket occupies one STT slot. Each admitted room reserves one slot of the shared Sonic budget, including rooms using Flux. `DEEPGRAM_STT_CONCURRENCY` defaults to five and should be set to the available Flux stream allocation. The effective global limit is the lower of `MAX_CONCURRENT_SESSIONS` and the Sonic budget, with the selected STT budget checked independently. A pending STT switch reserves capacity against both providers until it applies or rolls back. Set these budgets to your account limits after subtracting capacity reserved for other clients. [Cartesia concurrency limits](https://docs.cartesia.ai/use-the-api/concurrency-limits-and-timeouts)
+`CARTESIA_STT_CONCURRENCY` and `CARTESIA_TTS_CONCURRENCY` default to eight STT reservations and two Sonic reservations. Each admitted room reserves one Sonic slot, including rooms using Flux. Each admitted human reserves one slot of the selected STT provider. `DEEPGRAM_STT_CONCURRENCY` defaults to five. The room ceiling is the lower of `MAX_CONCURRENT_SESSIONS` and the Sonic budget. The provider-specific STT budgets and `MAX_CONCURRENT_HUMANS` are enforced independently. A pending STT switch reserves capacity against both providers until it applies or rolls back. Size these budgets for your account after subtracting capacity reserved for other clients. [Cartesia concurrency limits](https://docs.cartesia.ai/use-the-api/concurrency-limits-and-timeouts)
 
 ## OpenRouter routing
 
@@ -51,3 +53,14 @@ The default deployment requires only `OPENROUTER_API_KEY` for inference. `LLM_BA
 ## Group rooms
 
 Select **Create group** in the playground or pass `mode: "group"` in the session creation request. Room-only options are nested under `group`. Environment defaults use `GROUP__` keys. The server advertises the maximum room size and reserves STT capacity per human. Connected participant streams confirm their effective revision individually. The room reports partial configuration if any connected participant stream is disconnected, muted, or still starting. Only the host may change shared settings. See [Group conversations](group-conversations.md).
+
+| Setting | Default and effect |
+| --- | --- |
+| `agent_name`, `agent_aliases` | Alex, with `assistant` as an alias. The response policy uses these names for spoken addressing. |
+| `response_policy` | `contextual`. Also supports `explicit` and `open`. |
+| `ambiguous_classifier_enabled` | Off. Enables a bounded inference for selected ambiguous turns. |
+| `floor_settling_ms` | 100 ms after a contested floor clears. |
+| `response_intent_ms` | 4000 ms lifetime for pending eligible response intents. |
+| `interruption_policy`, `interruption_speech_ms` | `sustained` and 450 ms. The group policy also supports `directed` and `disabled`. |
+| `speculation_enabled` | On. Group speculative inference also requires the shared `eager_enabled` setting. |
+| `speculation_invalidation` | `conservative`. This is the supported group policy. |

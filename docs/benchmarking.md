@@ -34,3 +34,16 @@ Use `--scene` repeatedly, `--repeat`, and `--concurrency` to select coverage and
 Group comparison fixtures use the agent name Alex. The checked-in synthetic eSpeak NG manifest describes speaker identity, audio clip, scheduled sample offsets, expected response under each policy, interruption or reconnect actions, and optional coalesced-response grouping. The reference boundary for overlapping or coalesced turns is the **latest annotated speech end among the grouped tracks**. Other responses use the requesting speaker's own annotated end. Audio onset is measured on the observing LiveKit client with the same monotonic clock that schedules replay. The closest of five HTTP round-trip samples estimates server clock alignment for attribution and distinguishes publication before the annotated boundary from receiver onset. Clock RTT, pacing error, missing events, and unclassified or unattributed output are reported explicitly.
 
 The group runner writes `group-runs.json`, `group-summary.json`, and `group-summary.csv`. Reports include eligible misses, inappropriate responses, ignored human-to-human turns, premature replies, duplicate answers, attribution and coverage gaps, answer-content and interruption checks, speculation outcomes, and the received-audio latency distribution. Floor wait and optional classifier latency are recorded independently of provider turn detection. Group provider smoke also checks that both test participants receive one another's audio. Enable it with `VOICE_PROVIDER_SMOKE=1` and `VOICE_SMOKE_APP_URL` set to a credentialed deployment.
+
+## Deployment verification sample
+
+On 11 December 2026, the Bengaluru-hosted Linux deployment passed production HTTPS checks and a credentialed group smoke. Two independent LiveKit participants heard each other's audio. The addressed agent also recalled the other speaker's earlier statement. Cartesia baseline and eager smoke tests and the pinned OpenRouter streaming check passed. The two Deepgram smoke cases were skipped because the host lacked `DEEPGRAM_API_KEY`.
+
+The matched `agent-question` comparison captured complete telemetry and one attributable first-audio sample per variant. These are single observations from the benchmark host, measured from annotated fixture speech end to received substantive PCM.
+
+| Conversation | Baseline | Eager |
+| --- | ---: | ---: |
+| Direct, one human | 1798.61 ms | 1366.16 ms |
+| Group, two humans | 2092.93 ms | 2025.87 ms |
+
+An earlier spoken-name replay exposed a recognition error on the agent's name. The contextual policy recorded an ambiguous addressee and stayed silent. The live group smoke used the authenticated address action to verify context and audio delivery independently of name recognition. Keep spoken-name trials in policy benchmarks and report recognition, missed responses, and unintended responses alongside latency.
