@@ -50,6 +50,20 @@ export type Configuration = {
   enable_cached_acknowledgements: boolean
   acknowledgement_delay_ms: number
   acknowledgement_phrases: string[]
+  group: GroupConfiguration
+}
+
+export type GroupConfiguration = {
+  agent_name: string
+  agent_aliases: string[]
+  response_policy: 'explicit' | 'contextual' | 'open'
+  ambiguous_classifier_enabled: boolean
+  floor_settling_ms: number
+  response_intent_ms: number
+  interruption_policy: 'sustained' | 'directed' | 'disabled'
+  interruption_speech_ms: number
+  speculation_enabled: boolean
+  speculation_invalidation: 'conservative'
 }
 
 export type Capabilities = {
@@ -58,6 +72,7 @@ export type Capabilities = {
   upstream_providers: string[]
   stt_providers: { cartesia: STTOption<CartesiaSTT>; deepgram: STTOption<DeepgramSTT> }
   room_limit: number
+  max_group_participants: number
   voices: string[]
   acknowledgements: string[]
   missing: string[]
@@ -74,6 +89,49 @@ export type Connection = {
   token: string
   human_id: string
   agent_id: string
+  mode: 'direct' | 'group'
+  host: boolean
+  invite?: string
+}
+
+export type RoomParticipant = {
+  id: string
+  name: string
+  role: 'human' | 'agent'
+  connected?: boolean
+  muted?: boolean
+  host?: boolean
+}
+
+type Stream = {
+  state: string
+  epoch: number
+  desired_revision: number
+  effective_revision: number | null
+  turn_id: string | null
+  partial: string
+  eager: string
+  reconnects: number
+  dropped_events: number
+  stale_events: number
+}
+
+export type GroupSnapshot = {
+  context_revision: number
+  active_speakers: string[]
+  connected_humans: number
+  connected_stt_streams: number
+  floor: 'human' | 'agent' | 'settling' | 'quiet'
+  response_eligible: boolean
+  pending_intents: { participant_id: string; turn_id: string }[]
+  decisions: {
+    participant_id: string; turn_id: string; eligible: boolean
+    addressee: string; reason: string; classification_ms?: number
+  }[]
+  streams: Record<string, Stream>
+  peak_speakers: number
+  overlap_ms: number
+  counters: Record<string, number>
 }
 
 export type Event = {
@@ -92,6 +150,7 @@ export type Event = {
 
 export type Turn = {
   id: string
+  participant_id?: string
   revision: number
   times: Record<string, number>
   generations: Record<string, Record<string, unknown>>
@@ -102,6 +161,8 @@ export type Turn = {
   server_ms: number | null
   confirmed_to_publish_ms: number | null
   eot_ms: number | null
+  floor_wait_ms?: number
+  classification_ms?: number
   llm_ttfb_ms: number | null
   llm_first_speakable_ms: number | null
   eager_lead_ms: number | null
@@ -126,6 +187,9 @@ export type Distribution = {
 export type Snapshot = {
   session_id: string
   room: string
+  mode: Connection['mode']
+  participants: RoomParticipant[]
+  group?: GroupSnapshot | null
   state: string
   agent_state: string
   providers: Record<string, string>
@@ -135,8 +199,9 @@ export type Snapshot = {
   desired_revision: number
   configuration: Configuration | null
   desired_configuration: Configuration
-  configuration_status: { state: string; revision: number; reason?: string }
-  transcript: { speaker: 'human' | 'agent'; text: string; turn_id: string; interrupted?: boolean }[]
+  configuration_status: { state: string; revision: number; reason?: string; pending_participants?: string[] }
+  transcript: { speaker: 'human' | 'agent'; text: string; turn_id: string; interrupted?: boolean
+    participant_id?: string; display_name?: string; seq?: number }[]
   partial: string
   metrics: {
     enabled: boolean

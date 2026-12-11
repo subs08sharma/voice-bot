@@ -1,10 +1,10 @@
 import { Download, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import type { ReactNode } from 'react'
-import type { Capabilities, Configuration, DeepgramSTT } from './types'
+import type { Capabilities, Configuration, DeepgramSTT, GroupConfiguration } from './types'
 
-export function ConfigurationPanel({ value, defaults, capabilities, update, live, apply, applying }:
+export function ConfigurationPanel({ value, defaults, capabilities, update, live, apply, applying, group, readOnly }:
   { value: Configuration; defaults: Configuration; capabilities: Capabilities; update: (value: Configuration) => void;
-    live: boolean; apply: () => void; applying: boolean }) {
+    live: boolean; apply: () => void; applying: boolean; group: boolean; readOnly: boolean }) {
   const set = <K extends keyof Configuration>(key: K, next: Configuration[K]) => update({ ...value, [key]: next })
   type NumberKeys = { [K in keyof Configuration]: Configuration[K] extends number ? K : never }[keyof Configuration]
   type BooleanKeys = { [K in keyof Configuration]: Configuration[K] extends boolean ? K : never }[keyof Configuration]
@@ -21,6 +21,13 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       {Object.entries(options).map(([id, text]) => <option value={id} key={id}>{text}</option>)}
     </select></label>
   const options = (entries: string[]) => Object.fromEntries(entries.map(entry => [entry, entry]))
+  const room = value.group
+  const setRoom = <K extends keyof GroupConfiguration>(key: K, next: GroupConfiguration[K]) =>
+    set('group', { ...room, [key]: next })
+  const roomNumber = (label: string, key: 'floor_settling_ms' | 'response_intent_ms' | 'interruption_speech_ms',
+    min: number, max: number) =>
+    <label className="number-row">{label}<input type="number" min={min} max={max} step={1}
+      value={room[key]} onChange={event => setRoom(key, Number(event.target.value))} /></label>
   const stt = value.stt
   const sttOptions = capabilities.stt_providers[stt.provider]
   const sttNumber = (label: string, current: number, change: (next: number) => void,
@@ -40,7 +47,37 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
   }
 
   return <aside className="panel config">
-    <div className="panel-heading"><SlidersHorizontal size={17} /><h2>Configuration</h2></div>
+    <div className="panel-heading"><SlidersHorizontal size={17} /><h2>Configuration</h2>
+      {readOnly && <small className="heading-extra">HOST MANAGED</small>}</div>
+    <fieldset className="config-content" disabled={readOnly}>
+    {group && section('Room participation', <>
+      <label className="select-row">Agent name<input className="field-input" maxLength={32}
+        value={room.agent_name} onChange={event => setRoom('agent_name', event.target.value)} /></label>
+      <label className="select-row">Agent aliases <small>One per line</small>
+        <textarea key={room.agent_aliases.join('|')} rows={2} defaultValue={room.agent_aliases.join('\n')}
+          onBlur={event => setRoom('agent_aliases', event.target.value.split('\n').map(name => name.trim()).filter(Boolean))} />
+      </label>
+      <label className="select-row">Response policy<select value={room.response_policy}
+        onChange={event => setRoom('response_policy', event.target.value as GroupConfiguration['response_policy'])}>
+        <option value="explicit">Explicit addressing</option><option value="contextual">Contextual addressing</option>
+        <option value="open">Open participation</option>
+      </select></label>
+      <label className="toggle-row">Classify ambiguous questions<input type="checkbox" role="switch"
+        checked={room.ambiguous_classifier_enabled} disabled={room.response_policy === 'explicit'}
+        onChange={event => setRoom('ambiguous_classifier_enabled', event.target.checked)} /></label>
+      {roomNumber('Floor settling (ms)', 'floor_settling_ms', 0, 1000)}
+      {roomNumber('Response intent lifetime (ms)', 'response_intent_ms', 500, 15000)}
+      <label className="select-row">Interruption policy<select value={room.interruption_policy}
+        onChange={event => setRoom('interruption_policy', event.target.value as GroupConfiguration['interruption_policy'])}>
+        <option value="sustained">Sustained speech</option><option value="directed">Agent-directed speech</option>
+        <option value="disabled">Disabled</option>
+      </select></label>
+      {room.interruption_policy !== 'disabled' && roomNumber('Interruption speech (ms)', 'interruption_speech_ms', 150, 3000)}
+      <label className="toggle-row">Group speculation<input type="checkbox" role="switch"
+        checked={room.speculation_enabled} disabled={!value.eager_enabled}
+        onChange={event => setRoom('speculation_enabled', event.target.checked)} /></label>
+      <div className="setting-note">Up to {capabilities.max_group_participants} humans per room</div>
+    </>, true)}
     <div className="preset-buttons" role="group" aria-label="Experiment presets">
       <button type="button" aria-pressed={!value.eager_enabled} onClick={() => set('eager_enabled', false)}>Baseline</button>
       <button type="button" aria-pressed={value.eager_enabled} onClick={() => set('eager_enabled', true)}>Eager</button>
@@ -123,7 +160,7 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       {number('Provider buffer (ms)', 'tts_buffer_ms', value.tts_text_aggregation === 'token' ? 1 : 0, 5000)}
     </>)}
     {section('Conversation', <>
-      {toggle('Interruptions', 'enable_interruption')}
+      {!group && toggle('Interruptions', 'enable_interruption')}
       {toggle('Cached acknowledgements', 'enable_cached_acknowledgements')}
       {value.enable_cached_acknowledgements && <>
         {number('Acknowledgement delay (ms)', 'acknowledgement_delay_ms', 200, 2500)}
@@ -140,5 +177,6 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       <button className="ghost" onClick={exportConfig}><Download size={13} /> Export</button>
       {live && <button className="primary apply" onClick={apply} disabled={applying}>Apply configuration</button>}
     </div>
+    </fieldset>
   </aside>
 }

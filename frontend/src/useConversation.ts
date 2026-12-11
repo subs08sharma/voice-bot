@@ -6,7 +6,9 @@ import { mergeEvents } from './measurements'
 import type { Configuration, Connection, Event, Snapshot } from './types'
 
 type Network = { jitter?: number; rtt?: number; loss?: number; buffer?: number }
+type JoinOptions = { mode: Connection['mode']; displayName: string; invite?: string }
 const message = (error: unknown) => error instanceof Error ? error.message : 'The operation failed.'
+const departureUrl = (current: Connection) => sessionUrl(current) + (current.mode === 'group' ? '/participant' : '')
 
 export function useConversation() {
   const [connection, setConnection] = useState<Connection>()
@@ -19,6 +21,7 @@ export function useConversation() {
   const [needsAudio, setNeedsAudio] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [addressed, setAddressed] = useState(false)
   const [network, setNetwork] = useState<Network>({})
   const roomRef = useRef<LiveKitRoom | null>(null)
   const playbackMonitor = useRef<ReturnType<typeof startAudioMonitor>>(undefined)
@@ -27,6 +30,7 @@ export function useConversation() {
   const sessionRef = useRef<Connection | undefined>(undefined)
   const audioTrack = useRef<RemoteAudioTrack | null>(null)
   const audioContainer = useRef<HTMLDivElement>(null)
+  const addressTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
   const end = useCallback(async () => {
     const current = sessionRef.current
@@ -43,16 +47,18 @@ export function useConversation() {
     setMuted(false)
     setNeedsAudio(false)
     setNetwork({})
+    clearTimeout(addressTimer.current)
+    setAddressed(false)
     const closed = await Promise.allSettled([
       room?.disconnect(),
-      current ? request(sessionUrl(current), 'DELETE', undefined, current) : undefined,
+      current ? request(departureUrl(current), 'DELETE', undefined, current) : undefined,
     ])
     if (closed[1].status === 'rejected' && !String(closed[1].reason).includes('Session unavailable')) {
       setError(message(closed[1].reason))
     }
   }, [])
 
-  const start = async (configuration: Configuration, deviceId: string) => {
+  const start = async (configuration: Configuration, deviceId: string, options: JoinOptions) => {
     if (busy || sessionRef.current) return
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Microphone capture requires HTTPS or localhost.')
@@ -80,15 +86,24 @@ export function useConversation() {
     room.on(RoomEvent.ConnectionStateChanged, state => {
       if (roomRef.current === room) setMediaState(state)
     })
-    room.on(RoomEvent.ActiveSpeakersChanged, speakers => setActive(speakers.map(person => person.identity)))
-    room.on(RoomEvent.AudioPlaybackStatusChanged, playing => setNeedsAudio(!playing))
+    room.on(RoomEvent.ActiveSpeakersChanged, speakers => {
+      if (roomRef.current === room) setActive(speakers.map(person => person.identity))
+    })
+    room.on(RoomEvent.AudioPlaybackStatusChanged, playing => {
+      if (roomRef.current === room) setNeedsAudio(!playing)
+    })
     room.on(RoomEvent.TrackSubscribed, (track, _publication, participant) => {
-      if (track.kind !== Track.Kind.Audio || participant.identity !== sessionRef.current?.agent_id) return
-      audioTrack.current = track as RemoteAudioTrack
+      const current = sessionRef.current
+      if (roomRef.current !== room || track.kind !== Track.Kind.Audio || !current) return
+      const isAgent = participant.identity === current.agent_id
+      if (!isAgent && (current.mode !== 'group' || _publication.source !== Track.Source.Microphone)) return
       const element = track.attach()
       audioContainer.current?.append(element)
-      playbackMonitor.current?.setRemote(track.mediaStreamTrack,
-        () => !element.paused && !element.muted && !track.isMuted)
+      if (isAgent) {
+        audioTrack.current = track as RemoteAudioTrack
+        playbackMonitor.current?.setRemote(track.mediaStreamTrack,
+          () => !element.paused && !element.muted && !track.isMuted)
+      }
     })
     room.on(RoomEvent.TrackUnsubscribed, track => {
       track.detach().forEach(element => element.remove())
@@ -100,7 +115,11 @@ export function useConversation() {
     try {
       void room.startAudio().catch(() => setNeedsAudio(true))
       setMediaState('connecting')
-      const session = await request<Connection>('/api/sessions', 'POST', { configuration })
+      const session = options.invite
+        ? await request<Connection>('/api/sessions/join', 'POST', { invite: options.invite, display_name: options.displayName })
+        : await request<Connection>('/api/sessions', 'POST', {
+          configuration, mode: options.mode, display_name: options.displayName || undefined,
+        })
       sessionRef.current = session
       setConnection(session)
       await room.connect(session.url, session.token)
@@ -204,7 +223,7 @@ export function useConversation() {
   useEffect(() => {
     const onExit = () => {
       const current = sessionRef.current
-      if (current) void fetch(sessionUrl(current), { method: 'DELETE', keepalive: true,
+      if (current) void fetch(departureUrl(current), { method: 'DELETE', keepalive: true,
         headers: { Authorization: `Bearer ${current.capability}` } }).catch(() => undefined)
       playbackMonitor.current?.close()
       void roomRef.current?.disconnect()
@@ -247,8 +266,44 @@ export function useConversation() {
     }
   }
 
+  const reconnect = async () => {
+    const current = sessionRef.current
+    const room = roomRef.current
+    if (!current || !room || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const next = await request<Connection>(sessionUrl(current) + '/reconnect', 'POST', undefined, current)
+      await room.connect(next.url, next.token)
+      await room.localParticipant.setMicrophoneEnabled(!muted)
+      const microphone = room.localParticipant.getTrackPublications().find(track => track.kind === 'audio')
+      playbackMonitor.current?.setMicrophone(microphone?.audioTrack?.mediaStreamTrack)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const address = async () => {
+    const current = sessionRef.current
+    if (!current) return
+    await request(sessionUrl(current) + '/address', 'POST', undefined, current)
+    setAddressed(true)
+    clearTimeout(addressTimer.current)
+    addressTimer.current = setTimeout(() => setAddressed(false), 12000)
+  }
+
+  const terminate = async () => {
+    const current = sessionRef.current
+    if (!current) return
+    await request(sessionUrl(current), 'DELETE', undefined, current)
+    await end()
+  }
+
   return { connection, snapshot, events, playbackEstimate, mediaState, telemetry, active, muted, needsAudio, error,
-    busy, network, audioContainer, start, end, setMicrophone, switchDevice, apply, reset,
+    busy, network, audioContainer, start, end, setMicrophone, switchDevice, apply, reset, reconnect,
+    address, addressed, terminate,
     resumeAudio: () => {
       void playbackMonitor.current?.resume().catch(() => undefined)
       return roomRef.current?.startAudio().catch(cause => setError(message(cause)))

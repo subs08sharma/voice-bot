@@ -1,9 +1,9 @@
-import { AudioLines, Circle, Headphones, Mic, MicOff, PhoneOff, Play, RotateCcw, Waves } from 'lucide-react'
+import { AudioLines, Circle, Headphones, Link, Mic, MicOff, PhoneOff, Play, RotateCcw, Waves } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { request } from './api'
 import { ConfigurationPanel } from './ConfigurationPanel'
 import { Diagnostics } from './Diagnostics'
-import type { Capabilities, Configuration } from './types'
+import type { Capabilities, Configuration, Connection, RoomParticipant } from './types'
 import { useConversation } from './useConversation'
 
 export function App() {
@@ -15,9 +15,14 @@ export function App() {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [deviceId, setDeviceId] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [invite, setInvite] = useState(() => new URLSearchParams(location.hash.slice(1)).get('join') ?? '')
+  const [joinMode, setJoinMode] = useState<'direct' | 'create' | 'join'>(() => invite ? 'join' : 'direct')
+  const [displayName, setDisplayName] = useState('')
+  const [copied, setCopied] = useState(false)
   const endTranscript = useRef<HTMLDivElement>(null)
   const endText = conversation.snapshot?.transcript.at(-1)?.text
   const partial = conversation.snapshot?.partial
+  const streams = conversation.snapshot?.group?.streams
 
   useEffect(() => {
     let active = true
@@ -45,10 +50,21 @@ export function App() {
     return () => { active = false; media.removeEventListener('devicechange', enumerate) }
   }, [conversation.mediaState])
 
-  useEffect(() => { endTranscript.current?.scrollIntoView({ block: 'nearest' }) }, [endText, partial])
+  useEffect(() => { endTranscript.current?.scrollIntoView({ block: 'nearest' }) }, [endText, partial, streams])
 
   const session = conversation.snapshot
   const current = conversation.connection
+  const group = current ? current.mode === 'group' : joinMode !== 'direct'
+  const canManage = !current || current.host
+  const agentName = session?.participants.find(person => person.role === 'agent')?.name
+    ?? (group ? draft?.group.agent_name ?? 'Alex' : 'Voice agent')
+  const roster: RoomParticipant[] = group && session?.participants.length ? session.participants : [
+    { id: current?.human_id ?? 'local', role: 'human', name: group ? displayName || 'You' : 'You', connected: conversation.mediaState === 'connected' },
+    { id: current?.agent_id ?? 'agent', role: 'agent', name: agentName },
+  ]
+  const inviteLink = current?.invite
+    ? `${location.origin}${location.pathname}#join=${encodeURIComponent(current.invite)}` : undefined
+  const partials = group && current ? Object.entries(streams ?? {}).filter(([, stream]) => stream.partial) : []
   const status = session?.configuration_status
   const providerMissing = capabilities
     ? [...new Set([...capabilities.missing, ...capabilities.stt_providers[draft?.stt.provider ?? 'cartesia'].missing])]
@@ -56,6 +72,13 @@ export function App() {
   const waiting = submitting || status?.state === 'pending' || status?.state === 'applying' || status?.state === 'rolling_back'
   const who = conversation.active
   const connected = conversation.mediaState === 'connected'
+  const start = (config: Configuration) => {
+    const mode: Connection['mode'] = group ? 'group' : 'direct'
+    setCopied(false)
+    void conversation.start(config, deviceId, {
+      mode, displayName: displayName.trim(), invite: joinMode === 'join' ? invite.trim() : undefined,
+    })
+  }
   const perform = async (action: () => Promise<void>) => {
     setSubmitting(true)
     setError('')
@@ -79,42 +102,83 @@ export function App() {
       </div>
       {(conversation.error || error) && <div className="banner error" role="alert">{conversation.error || error}
         <button aria-label="Dismiss error" onClick={() => { setError(''); conversation.clearError() }}>×</button></div>}
-      {providerMissing.length > 0 && <div className="banner" role="status">
+      {providerMissing.length > 0 && joinMode !== 'join' && <div className="banner" role="status">
         <strong>Provider setup required.</strong> Set {providerMissing.join(', ')} on the server to start a conversation.
       </div>}
       <div className="workspace">
         {draft && defaults && capabilities
-          ? <ConfigurationPanel value={draft} defaults={defaults} capabilities={capabilities} live={Boolean(current)}
+          ? <ConfigurationPanel value={!canManage ? session?.desired_configuration ?? draft : draft}
+              defaults={defaults} capabilities={capabilities} live={Boolean(current && canManage)} group={group} readOnly={!canManage || !current && joinMode === 'join'}
               update={setDraft} applying={Boolean(waiting || !session)} apply={() => void perform(() => conversation.apply(draft))} />
           : <aside className="panel config"><div className="panel-heading"><h2>Configuration</h2></div><p className="loading">Loading provider settings…</p></aside>}
         <section className="panel conversation">
-          <div className="panel-heading"><Headphones size={17} /><h2>Voice conversation</h2>
+          <div className="panel-heading"><Headphones size={17} /><h2>{group ? 'Group room' : 'Voice conversation'}</h2>
             <button title="Reset conversation" className="icon-button heading-extra" aria-label="Reset conversation"
-              disabled={!session || !current || Boolean(waiting)} onClick={() => void perform(conversation.reset)}><RotateCcw size={15} /></button></div>
+              disabled={!session || !current || !canManage || Boolean(waiting)} onClick={() => void perform(conversation.reset)}><RotateCcw size={15} /></button></div>
+          {!current && <div className="room-entry">
+            <div className="room-modes" role="group" aria-label="Conversation mode">
+              <button className="ghost" aria-pressed={joinMode === 'direct'} onClick={() => setJoinMode('direct')}>One-to-one</button>
+              <button className="ghost" aria-pressed={joinMode === 'create'} onClick={() => setJoinMode('create')}>Create group</button>
+              <button className="ghost" aria-pressed={joinMode === 'join'} onClick={() => setJoinMode('join')}>Join group</button>
+            </div>
+            {group && <div className="room-fields">
+              <label className="select-row">Display name<input className="field-input" maxLength={40}
+                autoComplete="nickname" value={displayName} onChange={event => setDisplayName(event.target.value)} /></label>
+              {joinMode === 'join' && <label className="select-row">Invite code or link<input className="field-input"
+                value={invite} onChange={event => setInvite(event.target.value.includes('#join=')
+                  ? new URLSearchParams(event.target.value.split('#')[1]).get('join') ?? '' : event.target.value)} /></label>}
+              <p>Speech is transcribed by AI and contributes to shared conversation context. Wear headphones if you’re in the same physical space.</p>
+            </div>}
+          </div>}
+          {inviteLink && <div className="room-invite">
+            <input className="field-input" aria-label="Room invite link" readOnly value={inviteLink} onFocus={event => event.target.select()} />
+            <button className="ghost" onClick={() => void navigator.clipboard?.writeText(inviteLink)
+              .then(() => setCopied(true)).catch(() => setError('Select the invitation link to copy it.'))}>
+              <Link size={14} />{copied ? 'Copied' : 'Copy invite'}</button>
+          </div>}
           <div className="participants">
-            <div className={`person ${current && who.includes(current.human_id) ? 'speaking' : ''}`}>
-              <div className="person-icon">{conversation.muted ? <MicOff size={20} /> : <Mic size={20} />}</div>
-              <div><strong>You</strong><small>{conversation.muted ? 'Microphone muted' : connected ? 'Microphone live' : 'Microphone off'}</small></div>
-            </div>
-            <div className={`person agent ${current && who.includes(current.agent_id) ? 'speaking' : ''}`}>
-              <div className="person-icon"><AudioLines size={20} /></div>
-              <div><strong>Voice agent</strong><small>{current ? session?.agent_state ?? 'connecting' : 'Standing by'}</small></div>
-            </div>
+            {roster.map(person => {
+              const agent = person.role === 'agent'
+              const self = person.id === current?.human_id
+              const muted = self ? conversation.muted : person.muted
+              const speaking = !muted && (who.includes(person.id) || session?.group?.active_speakers.includes(person.id))
+              const media = self ? conversation.mediaState : person.connected ? 'connected' : 'waiting for media'
+              const state = agent ? current ? session?.agent_state ?? 'connecting' : 'Standing by'
+                : muted ? 'Microphone muted' : media === 'connected' ? 'Microphone live' : media
+              const stream = streams?.[person.id]
+              return <div key={person.id} className={`person ${agent ? 'agent' : ''} ${speaking ? 'speaking' : ''}`}>
+                <div className="person-icon">{agent ? <AudioLines size={20} /> : muted ? <MicOff size={20} /> : <Mic size={20} />}</div>
+                <div className="person-name"><strong>{person.name}{group && self ? ' (you)' : ''}</strong><small>{state}{person.host ? ' · host' : ''}</small>
+                  {current && stream && <small>STT {stream.state}{stream.effective_revision ? ` · r${stream.effective_revision}` : ''}
+                    {stream.effective_revision !== stream.desired_revision ? ` · desired r${stream.desired_revision}` : ''}</small>}</div>
+              </div>
+            })}
           </div>
+          {current && session?.group && <div className="room-floor" role="status">
+            <span className={`floor-state ${session.group.floor}`}><Circle size={7} fill="currentColor" />
+              {session.group.floor === 'human'
+                ? session.group.active_speakers.map(id => roster.find(person => person.id === id)?.name ?? id).join(', ')
+                : session.group.floor === 'agent' ? agentName
+                : session.group.floor === 'settling' ? 'Floor settling' : 'Floor open'}</span>
+            <span>{session.group.response_eligible ? 'Agent response eligible' : 'Agent listening for an invitation'}</span>
+          </div>}
           <div className="transcript-heading"><h3>Transcript</h3>
             {session?.configuration && <small>Revision {session.effective_revision} · {session.configuration.eager_enabled ? 'Eager' : 'Baseline'}</small>}
           </div>
           <div className="transcript" aria-label="Conversation transcript" role="log" aria-live="polite">
-            {!endText && !partial && <div className="empty">
+            {!endText && !partial && partials.length === 0 && <div className="empty">
               <div className="empty-mark"><Waves size={32} strokeWidth={1.3} /></div>
               <h3>{connected ? session?.state === 'active' ? 'Ready when you are' : 'Connecting to the agent' : 'Start a conversation'}</h3>
               <p>{connected ? 'Speak into your microphone. The transcript and timings will appear here.' : 'Choose your settings, then join with your microphone.'}</p>
             </div>}
-            {session?.transcript.map((line, index) => <div className={`transcript-line ${line.speaker}`} key={`${line.turn_id}-${index}`}>
-              <small>{line.speaker === 'human' ? 'You' : 'Voice agent'}{line.interrupted ? ' · interrupted' : ''}</small>
+            {session?.transcript.filter(line => line.text).map((line, index) => <div className={`transcript-line ${line.speaker}`} key={line.seq ?? `${line.turn_id}-${index}`}>
+              <small>{line.display_name ?? (line.speaker === 'human' ? 'You' : agentName)}{line.interrupted ? ' · interrupted' : ''}</small>
               <p>{line.text}</p>
             </div>)}
-            {partial && <div className="transcript-line human partial"><small>You · partial</small><p>{partial}</p></div>}
+            {current && partial && <div className="transcript-line human partial"><small>You · partial</small><p>{partial}</p></div>}
+            {partials.map(([id, stream]) => <div key={id} className="transcript-line human partial">
+              <small>{roster.find(person => person.id === id)?.name ?? id} · partial</small><p>{stream.partial}</p>
+            </div>)}
             <div ref={endTranscript} />
           </div>
           <div ref={conversation.audioContainer} hidden />
@@ -128,19 +192,30 @@ export function App() {
             {current ? <div className="call-buttons">
               <button className="ghost" disabled={!connected} onClick={() => void conversation.setMicrophone()}>
                 {conversation.muted ? <MicOff size={15} /> : <Mic size={15} />}{conversation.muted ? 'Unmute' : 'Mute'}</button>
-              <button className="end-call" disabled={conversation.busy} onClick={() => void conversation.end()}><PhoneOff size={15} /> End</button>
-            </div> : <button className="primary" disabled={!draft || conversation.busy || providerMissing.length > 0}
-              onClick={() => draft && void conversation.start(draft, deviceId)}><Play size={15} fill="currentColor" />
-              {conversation.busy ? 'Joining…' : 'Join conversation'}</button>}
+              {group && <button className="ghost" disabled={!connected || streams?.[current.human_id]?.state !== 'connected' || submitting}
+                onClick={() => void perform(conversation.address)}>{conversation.addressed ? 'Addressing agent' : `Address ${agentName}`}</button>}
+              {group && conversation.mediaState === 'disconnected' && <button className="ghost" disabled={conversation.busy}
+                onClick={() => void conversation.reconnect()}>Reconnect</button>}
+              <button className="end-call" disabled={conversation.busy} onClick={() => void conversation.end()}><PhoneOff size={15} />{group ? 'Leave' : 'End'}</button>
+            </div> : <button className="primary" disabled={!draft || conversation.busy || (joinMode !== 'join' && providerMissing.length > 0)
+                || (group && !displayName.trim()) || (joinMode === 'join' && invite.trim().length < 20)}
+              onClick={() => draft && start(draft)}><Play size={15} fill="currentColor" />
+              {conversation.busy ? 'Joining…' : joinMode === 'create' ? 'Create room' : joinMode === 'join' ? 'Join room' : 'Join conversation'}</button>}
           </div>
+          {current && group && canManage && <div className="call-message room-host">
+            <button className="end-call" disabled={submitting} onClick={() => {
+              if (window.confirm('End this room for everyone?')) void perform(conversation.terminate)
+            }}>End room for everyone</button></div>}
           {current && conversation.needsAudio && <div className="call-message"><button className="ghost" onClick={() => void conversation.resumeAudio()}>Enable audio playback</button></div>}
           {status && <div className="call-message" role="status">
             Configuration {status.state.replaceAll('_', ' ')} · revision {status.revision}
             {session && session.desired_revision !== session.effective_revision && ` · desired r${session.desired_revision} · effective ${session.effective_revision === null ? 'pending' : `r${session.effective_revision}`}`}
             {status.reason ? ` · ${status.reason}` : ''}
+            {Boolean(status.pending_participants?.length) && ` · waiting for ${status.pending_participants?.map(id => roster.find(person => person.id === id)?.name ?? id).join(', ')}`}
           </div>}
         </section>
-        <Diagnostics snapshot={session} events={conversation.events} network={conversation.network} playbackEstimate={conversation.playbackEstimate} />
+        <Diagnostics snapshot={session} events={conversation.events} network={conversation.network}
+          playbackEstimate={group ? undefined : conversation.playbackEstimate} />
       </div>
       <footer className="footer">
         <span>{session ? `Session ${session.session_id.slice(0, 8)} · revision ${session.revision}` : 'No active session'}</span>
