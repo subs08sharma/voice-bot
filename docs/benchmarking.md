@@ -15,3 +15,22 @@ LiveKit receiver onset is the primary repeatable end-to-end measurement and the 
 Reports include raw events, per-turn CSV, summary JSON/CSV, and Markdown. Latency percentiles include attributable slow replies. Missed, failed, premature and unattributed responses have explicit counts. Over-segmentation is estimated conservatively as observed STT endings above the annotated count. Pipeline mode also counts EOT signals that arrive during annotated speech. Reports include cancellation rate, additional inference requests from withdrawn predictions, and event coverage. Separate reports by STT provider, deployment region, mode, and cold or warm setup. Pipeline mode classifies filler by frame type. LiveKit replay with filler enabled cannot attribute received audio to filler or substantive speech. Received PCM timing precedes speaker playout. Match complex or overlapping turns against raw events before using automated onset attribution as accuracy evidence.
 
 `VOICE_PROVIDER_SMOKE=1 uv run pytest -m provider` runs the opt-in provider smoke for each credentialed recognizer. Set `VOICE_SMOKE_APP_URL=http://127.0.0.1:8000` with the app running to exercise the LiveKit microphone and receiver path. Synthetic fixtures are a reproducible probe, with limited external validity for false-EOT rate, noise robustness and recognition accuracy in natural speech. For those experiments, provide a human-recorded manifest with speech-boundary annotations and manually checked transcript references.
+
+## Group replay
+
+Use a running deployment with LiveKit Cloud and provider credentials, then select annotated group scenes. The harness joins one independent LiveKit client per participant and uses the same capture format and microphone publication grants as the browser.
+
+```sh
+cd backend
+uv run --locked voice-benchmark --mode group --app-url http://127.0.0.1:8000 \
+  --scene agent-question --compare-direct --preset both
+uv run --locked voice-benchmark --mode group --app-url http://127.0.0.1:8000 \
+  --scene overlap --preset both --group-policy contextual --group-policy explicit \
+  --group-settling-ms 0 --group-settling-ms 100 --group-participants 2
+```
+
+Use `--scene` repeatedly, `--repeat`, and `--concurrency` to select coverage and load. Repeated participant-count, policy, and settling flags form comparison variants. `--compare-direct` uses the same agent-question clip in both conversation modes. Group baseline disables speculative generation while retaining provider eagerness. Group replay uses empty initial context and disables fillers to identify substantive audio accurately. The `concurrent-rooms` scene creates two rooms together and records each independently. When running batches, configure room, provider, global-human and admission-rate quotas for the load. Runs rejected by the API are reported as errors.
+
+Group comparison fixtures use the agent name Alex. The checked-in synthetic eSpeak NG manifest describes speaker identity, audio clip, scheduled sample offsets, expected response under each policy, interruption or reconnect actions, and optional coalesced-response grouping. The reference boundary for overlapping or coalesced turns is the **latest annotated speech end among the grouped tracks**. Other responses use the requesting speaker's own annotated end. Audio onset is measured on the observing LiveKit client with the same monotonic clock that schedules replay. The closest of five HTTP round-trip samples estimates server clock alignment for attribution and distinguishes publication before the annotated boundary from receiver onset. Clock RTT, pacing error, missing events, and unclassified or unattributed output are reported explicitly.
+
+The group runner writes `group-runs.json`, `group-summary.json`, and `group-summary.csv`. Reports include eligible misses, inappropriate responses, ignored human-to-human turns, premature replies, duplicate answers, attribution and coverage gaps, answer-content and interruption checks, speculation outcomes, and the received-audio latency distribution. Floor wait and optional classifier latency are recorded independently of provider turn detection. Group provider smoke also checks that both test participants receive one another's audio. Enable it with `VOICE_PROVIDER_SMOKE=1` and `VOICE_SMOKE_APP_URL` set to a credentialed deployment.

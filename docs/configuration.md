@@ -47,3 +47,7 @@ Set `DEEPGRAM_API_KEY` to make Flux available. To make it the server default, se
 `LLM_MODELS` and `OPENROUTER_PROVIDERS` are server allowlists. When routing is automatic, the priority control selects OpenRouter's default or sorts the allowed upstreams by latency, throughput or price. Selecting an upstream gives it routing precedence. Disabling fallback with an explicit upstream restricts routing to that slug. Use the full endpoint tag where a provider has variants. The route must also pass OpenRouter account guardrails and parameter compatibility. [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
 
 The default deployment requires only `OPENROUTER_API_KEY` for inference. `LLM_BACKEND=groq` and `GROQ_API_KEY` opt into the direct Groq extension and hide the OpenRouter routing controls. Selecting `groq` as an upstream from an OpenRouter deployment uses the OpenRouter credential.
+
+## Group rooms
+
+Select **Create group** in the playground or pass `mode: "group"` in the session creation request. Room-only options are nested under `group`. Environment defaults use `GROUP__` keys. The server advertises the maximum room size and reserves STT capacity per human. Connected participant streams confirm their effective revision individually. The room reports partial configuration if any connected participant stream is disconnected, muted, or still starting. Only the host may change shared settings. See [Group conversations](group-conversations.md).

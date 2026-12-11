@@ -20,3 +20,7 @@ The FastAPI lifespan owns room admission, teardown and the LiveKit API client. E
 Only the expected human identity enters STT. LiveKit gives the pipeline mono 16 kHz input; Cartesia and output operate at mono 24 kHz. Pipecat and LiveKit handle resampling. The browser and agent independently join the room. FastAPI serves static assets and the SPA fallback outside API and health paths.
 
 `config.py` defines typed server settings and provider-specific session settings. `domain.py` carries room, participant, generation and strategy types. `sessions.py` exposes the media and pipeline boundaries for injecting fakes. `stt.py` wraps the two native turn-aware recognizers with shared stream fencing. `pipeline.py` assembles the pipeline and owns LLM and output integration. `telemetry.py` is independent of provider SDKs.
+
+## Shared rooms
+
+Group rooms extend the same runtime and deployment. Each admitted human has an isolated LiveKit microphone reader and Pipecat perception worker. A room coordinator owns normalized turn events and shared, speaker-attributed history, then authorizes the single LLM and TTS pipeline. The direct path retains its native Pipecat context aggregation and eager-turn strategy. See [Group conversations](group-conversations.md).

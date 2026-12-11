@@ -58,3 +58,7 @@ From the root, `docker compose up --build` serves the compiled UI and API togeth
 [Architecture](docs/architecture.md) · [Conversation lifecycle](docs/conversation-lifecycle.md) · [Configuration](docs/configuration.md) · [Metrics](docs/latency-and-metrics.md) · [Deployment](docs/deployment.md) · [Extensibility](docs/extensibility.md) · [Decisions](docs/decisions.md) · [Limitations](docs/limitations.md)
 
 The 500 ms meaningful-response target is an experiment goal. Use comparable measured run outputs for any performance claim.
+
+## Group rooms
+
+Use **Create group**, enter a display name, and share the room invite with the other participants. Up to four humans can join by default. Name the agent in conversation or use **Address agent** before speaking. Hosts can change room settings or end the room for everyone. The [group architecture and lifecycle](docs/group-conversations.md) cover speaker attribution, floor policy, speculation, resource budgets, and diagnostics. [Group replay instructions](docs/benchmarking.md#group-replay) describe the annotated LiveKit benchmarks.
