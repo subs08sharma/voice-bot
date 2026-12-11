@@ -1,0 +1,345 @@
+{
+  "sample_rate": 16000,
+  "fixture_source": "Synthetic eSpeak NG 1.52.0 en-us+f3, en+m2 and en-us+m3",
+  "scenes": [
+    {
+      "id": "agent-question",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true
+        }
+      ],
+      "direct_comparison": true
+    },
+    {
+      "id": "human-discussion",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "ordinary-alice.wav",
+          "participant": "alice",
+          "reference": "Bob, I think we should use PostgreSQL for our new application.",
+          "duration_samples": 61180,
+          "start_sample": 4800,
+          "end_sample": 65980,
+          "expected_response": false
+        },
+        {
+          "audio": "ordinary-bob.wav",
+          "participant": "bob",
+          "reference": "Alice, we also need to support distributed writes across multiple regions.",
+          "duration_samples": 68368,
+          "start_sample": 88384,
+          "end_sample": 156752,
+          "expected_response": false
+        }
+      ]
+    },
+    {
+      "id": "shared-context",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "ordinary-bob.wav",
+          "participant": "bob",
+          "reference": "Alice, we also need to support distributed writes across multiple regions.",
+          "duration_samples": 68368,
+          "start_sample": 4800,
+          "end_sample": 73168,
+          "expected_response": false
+        },
+        {
+          "audio": "recall.wav",
+          "participant": "alice",
+          "reference": "Alex, what did Bob say we need to support?",
+          "duration_samples": 41848,
+          "start_sample": 101968,
+          "end_sample": 143816,
+          "expected_response": true
+        }
+      ],
+      "expected_answer_fragments": [
+        [
+          "distributed writes",
+          "distributed rights"
+        ],
+        [
+          "region",
+          "regions"
+        ]
+      ]
+    },
+    {
+      "id": "follow-up",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true
+        },
+        {
+          "audio": "follow-up.wav",
+          "participant": "alice",
+          "reference": "And what about its population?",
+          "duration_samples": 26901,
+          "start_sample": 128848,
+          "end_sample": 155749,
+          "expected_response": [
+            "contextual",
+            "open"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "overlap",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true,
+          "response_group": "overlap"
+        },
+        {
+          "audio": "recent-change.wav",
+          "participant": "bob",
+          "reference": "I have new information. The system must run in three regions with no shared disk.",
+          "duration_samples": 68595,
+          "start_sample": 10400,
+          "end_sample": 78995,
+          "expected_response": false,
+          "response_group": "overlap"
+        }
+      ]
+    },
+    {
+      "id": "speculation-context-change",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true,
+          "response_group": "context-change"
+        },
+        {
+          "audio": "recent-change.wav",
+          "participant": "bob",
+          "reference": "I have new information. The system must run in three regions with no shared disk.",
+          "duration_samples": 68595,
+          "start_sample": 42128,
+          "end_sample": 110723,
+          "expected_response": false,
+          "response_group": "context-change"
+        }
+      ],
+      "race": "A second participant starts near the first participant's eager boundary."
+    },
+    {
+      "id": "other-participant-end",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "ordinary-bob.wav",
+          "participant": "bob",
+          "reference": "Alice, we also need to support distributed writes across multiple regions.",
+          "duration_samples": 68368,
+          "start_sample": 4800,
+          "end_sample": 73168,
+          "expected_response": false,
+          "response_group": "different-eot"
+        },
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 37968,
+          "end_sample": 72423,
+          "expected_response": true,
+          "response_group": "different-eot"
+        }
+      ],
+      "race": "The other participant's final may arrive before the directed turn's final."
+    },
+    {
+      "id": "nearly-simultaneous-requests",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true,
+          "response_group": "coalesced"
+        },
+        {
+          "audio": "second-question.wav",
+          "participant": "bob",
+          "reference": "Alex, can you also suggest a suitable caching layer?",
+          "duration_samples": 48405,
+          "start_sample": 7360,
+          "end_sample": 55765,
+          "expected_response": true,
+          "response_group": "coalesced"
+        }
+      ]
+    },
+    {
+      "id": "playback-interruption",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "long-request.wav",
+          "participant": "alice",
+          "reference": "Alex, tell a long story about two explorers crossing a desert.",
+          "duration_samples": 58473,
+          "start_sample": 4800,
+          "end_sample": 63273,
+          "expected_response": true
+        },
+        {
+          "audio": "interjection.wav",
+          "participant": "bob",
+          "reference": "Alex, stop, please pause the story right there.",
+          "duration_samples": 46042,
+          "start_sample": 124080,
+          "end_sample": 170122,
+          "expected_response": true
+        }
+      ],
+      "expected_interruption": true
+    },
+    {
+      "id": "open-turn-reconnect",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "unfinished.wav",
+          "participant": "bob",
+          "reference": "Alice, I was going to tell you something about the new database, because",
+          "duration_samples": 65426,
+          "start_sample": 4800,
+          "end_sample": 70226,
+          "expected_response": false,
+          "abort_expected": true
+        },
+        {
+          "audio": "returned.wav",
+          "participant": "bob",
+          "reference": "Alex, what is the largest ocean on Earth?",
+          "duration_samples": 34955,
+          "start_sample": 126224,
+          "end_sample": 161179,
+          "expected_response": true
+        }
+      ],
+      "actions": [
+        {
+          "participant": "bob",
+          "at_ms": 4139,
+          "action": "disconnect"
+        },
+        {
+          "participant": "bob",
+          "at_ms": 5489,
+          "action": "reconnect"
+        }
+      ]
+    },
+    {
+      "id": "concurrent-rooms",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob"
+      },
+      "turns": [
+        {
+          "audio": "question.wav",
+          "participant": "alice",
+          "reference": "Alex, what is the capital of Japan?",
+          "duration_samples": 34455,
+          "start_sample": 4800,
+          "end_sample": 39255,
+          "expected_response": true
+        }
+      ],
+      "rooms": 2
+    },
+    {
+      "id": "open-policy",
+      "participants": {
+        "alice": "Alice",
+        "bob": "Bob",
+        "chris": "Chris"
+      },
+      "turns": [
+        {
+          "audio": "open-question.wav",
+          "participant": "chris",
+          "reference": "Where should we meet tomorrow?",
+          "duration_samples": 20593,
+          "start_sample": 4800,
+          "end_sample": 25393,
+          "expected_response": [
+            "open"
+          ]
+        }
+      ]
+    }
+  ]
+}

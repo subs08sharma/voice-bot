@@ -177,3 +177,67 @@ def test_stt_environment_defaults_and_sample_rates(monkeypatch):
     defaults = SessionDefaults(_env_file=None)
     assert defaults.stt.provider == "deepgram"
     assert defaults.stt.model == "flux-general-multi"
+
+
+def test_group_fixtures_and_overlap_reference_boundary():
+    import json
+
+    from voice_platform.benchmark import RATE
+    from voice_platform.group_benchmark import GROUP_MANIFEST, prepare_tracks, score
+
+    manifest = json.loads(GROUP_MANIFEST.read_text())
+    for scene in manifest["scenes"]:
+        tracks, samples = prepare_tracks(scene, GROUP_MANIFEST.parent)
+        assert all(len(track) == samples * 2 for track in tracks.values())
+    scene = next(scene for scene in manifest["scenes"] if scene["id"] == "overlap")
+    alice, bob = scene["turns"]
+    anchor = 10
+    boundary = anchor * 1000 + bob["end_sample"] * 1000 / RATE
+    events = [
+        {
+            "type": "transcript.final",
+            "turn_id": "a",
+            "participant_id": "a-id",
+            "at_ms": anchor * 1000 + alice["end_sample"] * 1000 / RATE + 200,
+            "data": {"text": alice["reference"]},
+        },
+        {
+            "type": "transcript.final",
+            "turn_id": "b",
+            "participant_id": "b-id",
+            "at_ms": boundary + 200,
+            "data": {"text": bob["reference"]},
+        },
+        {"type": "floor.granted", "turn_id": "a", "generation_id": "g", "data": {"wait_ms": 120}},
+        {"type": "output.published", "turn_id": "a", "generation_id": "g", "at_ms": boundary + 400},
+        {"type": "output.stopped", "turn_id": "a", "generation_id": "g", "at_ms": boundary + 1000},
+    ]
+    rows, stray, unclassified = score(
+        scene,
+        events,
+        {"alice": "a-id", "bob": "b-id"},
+        [((boundary + 500) / 1000, "unclassified")],
+        anchor,
+        0,
+        5,
+        "contextual",
+    )
+    assert rows[0]["first_response_ms"] == 500
+    assert rows[0]["floor_wait_ms"] == 120
+    assert rows[1]["outcome"] == "ignored"
+    assert stray == unclassified == 0
+
+
+def test_group_answer_fragment_checks_keep_annotated_transcription_alternatives():
+    from voice_platform.group_benchmark import answer_fragments_present
+
+    expected = [["distributed writes", "distributed rights"], ["region", "regions"]]
+    assert answer_fragments_present(
+        expected, "Bob said distributed writes across multiple regions."
+    )
+    assert answer_fragments_present(
+        expected, "Bob said distributed rights across multiple regions."
+    )
+    assert not answer_fragments_present(
+        expected, "Bob said we should distribute the load across regions."
+    )

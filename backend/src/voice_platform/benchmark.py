@@ -566,6 +566,10 @@ def write_reports(output: Path, records: list[dict]):
 
 
 async def run(args):
+    if args.mode == "group":
+        from .group_benchmark import run_group
+
+        return await run_group(args)
     manifest = json.loads(args.manifest.read_text())
     scenes = [scene for scene in manifest["scenes"] if not args.scene or scene["id"] in args.scene]
     if not scenes:
@@ -677,7 +681,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
-    parser.add_argument("--mode", choices=("pipeline", "livekit"), default="livekit")
+    parser.add_argument("--mode", choices=("pipeline", "livekit", "group"), default="livekit")
     parser.add_argument("--app-url", default="http://127.0.0.1:8000")
     parser.add_argument(
         "--stt-provider", choices=tuple(TURN_PRESETS), help="Override the configured STT provider"
@@ -702,6 +706,17 @@ def main():
     parser.add_argument("--scene", action="append")
     parser.add_argument("--warm", action="store_true")
     parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--group-policy", choices=("explicit", "contextual", "open"), action="append"
+    )
+    parser.add_argument("--group-settling-ms", type=int, action="append")
+    parser.add_argument(
+        "--group-participants",
+        type=int,
+        action="append",
+        help="Replay at least this many independent humans, padding with silent participants.",
+    )
+    parser.add_argument("--compare-direct", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("../benchmarks/reports"))
     args = parser.parse_args()
     if not 1 <= args.concurrency <= 20 or not 1 <= args.repeat <= 20:

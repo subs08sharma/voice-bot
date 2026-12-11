@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from voice_platform.benchmark import MANIFEST, livekit_replay, load_audio, pipeline_replay
+from voice_platform.benchmark import MANIFEST, RATE, livekit_replay, load_audio, pipeline_replay
 from voice_platform.config import SessionConfiguration, SessionDefaults, Settings, default_stt
 
 
@@ -86,3 +86,45 @@ async def test_openrouter_pinned_stream():
     finally:
         await llm._client.close()
     assert "".join(answer).strip()
+
+
+@pytest.mark.provider
+async def test_group_livekit_perception_and_substantive_response():
+    from voice_platform.group_benchmark import GROUP_MANIFEST, livekit_group_replay
+
+    if os.getenv("VOICE_PROVIDER_SMOKE") != "1":
+        pytest.skip("Set VOICE_PROVIDER_SMOKE=1 to authorize provider requests")
+    base_url = os.getenv("VOICE_SMOKE_APP_URL")
+    if not base_url:
+        pytest.skip("Set VOICE_SMOKE_APP_URL to a provider-enabled deployment")
+    config = SessionConfiguration.model_validate(
+        {
+            **SessionDefaults().model_dump(),
+            "enable_cached_acknowledgements": False,
+        }
+    )
+    fixture = next(
+        row
+        for row in json.loads(GROUP_MANIFEST.read_text())["scenes"]
+        if row["id"] == "shared-context"
+    )
+    # Verify context recall and the UI invitation independently of how the
+    # recognizer spells the agent's name in synthetic speech.
+    question = fixture["turns"][-1]
+    fixture["actions"] = [
+        {
+            "participant": question["participant"],
+            "at_ms": question["start_sample"] * 1000 / RATE - 700,
+            "action": "address_agent",
+        }
+    ]
+    outcome = await livekit_group_replay(fixture, GROUP_MANIFEST.parent, config, base_url)
+    assert outcome["event_coverage_complete"]
+    assert [row["outcome"] for row in outcome["rows"]] == ["ignored", "measured"], outcome["rows"]
+    assert outcome["rows"][-1]["decision"] == "ui_invitation"
+    assert outcome["expected_answer_fragments_present"], [
+        event["data"]["text"]
+        for event in outcome["events"]
+        if event["type"] in ("transcript.final", "transcript.assistant")
+    ]
+    assert outcome["human_audio_observed"] == {"alice": ["bob"], "bob": ["alice"]}
