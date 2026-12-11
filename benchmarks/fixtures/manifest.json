@@ -1,0 +1,119 @@
+{
+  "sample_rate": 16000,
+  "fixture_source": "synthetic eSpeak NG 1.52.0 en-us",
+  "warmup": "short.wav",
+  "scenes": [
+    {
+      "id": "short",
+      "audio": "short.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 27807,
+          "reference": "What is the capital of Japan?"
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "long",
+      "audio": "long.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 103780,
+          "reference": "Explain why the Moon looks different throughout a month. Give two examples and keep each example to one sentence."
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "pause",
+      "audio": "pause.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 63966,
+          "reference": "What is the difference between a solar eclipse and a lunar eclipse?"
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "incomplete",
+      "audio": "incomplete.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 84117,
+          "reference": "When I was making that, um how do you tell when bread dough has risen enough?"
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "correction",
+      "audio": "correction.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 68580,
+          "reference": "What is the capital of Sweden actually, what is the capital of Norway?"
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "silence",
+      "audio": "silence.wav",
+      "turns": [],
+      "tail_seconds": 3
+    },
+    {
+      "id": "interruption",
+      "audio": "interruption.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 53430,
+          "reference": "Tell me a long story about two explorers crossing a desert."
+        },
+        {
+          "start_sample": 79830,
+          "end_sample": 122358,
+          "reference": "Stop. Summarize the story in one sentence."
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "multi-turn",
+      "audio": "multi-turn.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 57022,
+          "reference": "My favorite color is green. Can you suggest a matching color?"
+        },
+        {
+          "start_sample": 113022,
+          "end_sample": 138070,
+          "reference": "What color did I say I liked?"
+        }
+      ],
+      "tail_seconds": 3
+    },
+    {
+      "id": "noise",
+      "audio": "noise.wav",
+      "turns": [
+        {
+          "start_sample": 3200,
+          "end_sample": 28088,
+          "reference": "Where does the Danube River end?"
+        }
+      ],
+      "tail_seconds": 3
+    }
+  ]
+}

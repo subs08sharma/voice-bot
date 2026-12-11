@@ -1,0 +1,99 @@
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from voice_platform.benchmark import (
+    MANIFEST,
+    Onsets,
+    load_audio,
+    paced_replay,
+    turn_rows,
+    write_reports,
+)
+from voice_platform.config import SessionConfiguration
+from voice_platform.telemetry import EventLog, distribution, duration
+
+
+def test_configuration_combinations_and_safe_limits():
+    with pytest.raises(ValueError, match="Eager threshold"):
+        SessionConfiguration(eager_eot_threshold=0.9)
+    with pytest.raises(ValueError, match="does not support"):
+        SessionConfiguration(llm_reasoning_effort="none")
+    with pytest.raises(ValueError, match="positive"):
+        SessionConfiguration(tts_text_aggregation="token")
+    with pytest.raises(ValueError, match="approved phrases"):
+        SessionConfiguration(acknowledgement_phrases=("arbitrary text",))
+
+
+def test_metrics_use_explicit_intervals_and_valid_samples():
+    log = EventLog("session", True, capacity=4)
+    common = {"revision": 3, "turn": "turn", "generation": "gen"}
+    log.emit("speech.end_estimated", at_ms=100, **common)
+    log.emit("llm.started", at_ms=150, data={"speculative": True, "mode": "eager"}, **common)
+    log.emit("llm.first_speakable", at_ms=270, **common)
+    log.emit("flux.end", at_ms=220, **common)
+    log.emit("speculation.committed", at_ms=221, **common)
+    log.emit("output.published", at_ms=410, **common)
+    log.emit("turn.completed", at_ms=600, **common)
+    result = log.metrics.snapshot()
+    assert result["server"]["p95"] == 310
+    assert result["turns"][0]["eager_lead_ms"] == 70
+    assert result["turns"][0]["llm_first_speakable_ms"] == 120
+    assert len(log.events) == 4
+    assert duration(None, 5) is None
+    assert duration(5, 4) is None
+    assert duration(float("nan"), 9) is None
+    assert distribution([])["p50"] is None
+
+
+async def test_replay_pacing_and_report(tmp_path: Path):
+    count = 0
+
+    async def sink(chunk):
+        nonlocal count
+        assert len(chunk) == 640
+        count += 1
+
+    start = asyncio.get_running_loop().time()
+    anchor, _ = await paced_replay(bytes(640 * 6), sink)
+    assert asyncio.get_running_loop().time() - start >= 0.09
+    assert count == 6
+    onsets = Onsets()
+    onsets.points = [(anchor + 0.31, "ack"), (anchor + 0.62, "substantive")]
+    scene = {"turns": [{"start_sample": 0, "end_sample": 3200}]}
+    rows = turn_rows(scene, anchor, onsets, measurable=True)
+    assert rows[0]["first_response_ms"] == 420
+    assert rows[0]["first_ack_ms"] == 110
+    write_reports(
+        tmp_path,
+        [
+            {
+                "id": "test",
+                "preset": "baseline",
+                "scene": "short",
+                "mode": "pipeline",
+                "warm": False,
+                "rows": rows,
+            }
+        ],
+    )
+    assert json.loads((tmp_path / "summary.json").read_text())[0]["samples"] == 1
+
+
+def test_fixture_audio_contract():
+    manifest = json.loads(MANIFEST.read_text())
+    for scene in manifest["scenes"]:
+        frames = len(load_audio(MANIFEST.parent / scene["audio"])) // 2
+        for turn in scene["turns"]:
+            assert 0 <= turn["start_sample"] < turn["end_sample"] <= frames
+
+
+def test_annotated_transcript_error_uses_reference_word_count():
+    from voice_platform.benchmark import transcript_error
+
+    scene = {"turns": [{"reference": "Please say green."}]}
+    events = [{"type": "transcript.final", "data": {"text": "Please say blue"}}]
+    assert transcript_error(scene, events) == {"reference_words": 3, "edit_errors": 1, "wer": 1 / 3}
+    assert transcript_error({"turns": []}, events)["wer"] is None

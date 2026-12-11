@@ -1,0 +1,135 @@
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ENV_FILES = ("../.env", ".env")
+FLUX_HOSTS = {
+    "global": "api.deepgram.com",
+    "us": "api.us.deepgram.com",
+    "eu": "api.eu.deepgram.com",
+    "au": "api.au.deepgram.com",
+    "in": "api.in.deepgram.com",
+}
+MODELS = {
+    "openai/gpt-oss-20b": ("low", "medium", "high"),
+    "openai/gpt-oss-120b": ("low", "medium", "high"),
+    "qwen/qwen3.8-27b": ("none", "default", "low", "medium", "high"),
+}
+PHRASES = ("Let me think.", "One moment.", "Okay.", "Let me check.")
+PROMPT = (
+    "You are a helpful, natural conversational voice assistant. Respond directly and concisely "
+    "using language suitable for spoken conversation. Prefer short sentences. Avoid markdown, "
+    "unnecessary lists, lengthy introductions and repetitive acknowledgements. Maintain "
+    "conversational context and adapt naturally when the user corrects or interrupts you."
+)
+
+
+class SessionConfiguration(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    stt_model: Literal["flux-general-en", "flux-general-multi"] = "flux-general-en"
+    eager_enabled: bool = True
+    eager_eot_threshold: float = Field(0.5, ge=0.3, le=0.9)
+    eot_threshold: float = Field(0.8, ge=0.5, le=0.99)
+    eot_timeout_ms: int = Field(1000, ge=500, le=60000)
+    enable_silero_vad: bool = False
+    vad_confidence: float = Field(0.7, ge=0.1, le=1)
+    vad_start_secs: float = Field(0.2, ge=0.05, le=1)
+    vad_stop_secs: float = Field(0.2, ge=0.05, le=2)
+    vad_min_volume: float = Field(0.6, ge=0, le=1)
+    llm_model: Literal["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"] = (
+        "openai/gpt-oss-20b"
+    )
+    llm_reasoning_effort: Literal["none", "default", "low", "medium", "high"] = "low"
+    llm_temperature: float = Field(0.4, ge=0, le=2)
+    llm_max_completion_tokens: int = Field(512, ge=64, le=1024)
+    system_prompt: str = Field(PROMPT, min_length=1, max_length=4000)
+    history_turns: int = Field(12, ge=1, le=30)
+    tts_model: Literal["sonic-3.6", "sonic-3.5"] = "sonic-3.6"
+    tts_voice_id: str = Field("", max_length=64)
+    tts_language: Literal["en", "es", "fr", "de", "pt", "it", "ja", "hi"] = "en"
+    tts_speed: float = Field(1.0, ge=0.6, le=1.5)
+    tts_text_aggregation: Literal["sentence", "token"] = "sentence"
+    tts_buffer_ms: int = Field(0, ge=0, le=5000)
+    enable_interruption: bool = True
+    enable_cached_acknowledgements: bool = False
+    acknowledgement_delay_ms: int = Field(600, ge=200, le=2500)
+    acknowledgement_phrases: tuple[str, ...] = Field(PHRASES, min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def combinations(self):
+        if self.eager_eot_threshold > self.eot_threshold:
+            raise ValueError("Eager threshold must be at or below final threshold")
+        if self.llm_reasoning_effort not in MODELS[self.llm_model]:
+            raise ValueError("Selected model does not support this reasoning effort")
+        if self.tts_text_aggregation == "token" and self.tts_buffer_ms == 0:
+            raise ValueError("Token aggregation requires a positive Cartesia managed buffer")
+        if any(phrase not in PHRASES for phrase in self.acknowledgement_phrases):
+            raise ValueError("Choose acknowledgements from the approved phrases")
+        if len(set(self.acknowledgement_phrases)) != len(self.acknowledgement_phrases):
+            raise ValueError("Acknowledgement phrases must be unique")
+        if self.enable_cached_acknowledgements and self.tts_language != "en":
+            raise ValueError("Cached acknowledgement phrases are available in English")
+        return self
+
+
+class SessionDefaults(SessionConfiguration, BaseSettings):
+    model_config = SettingsConfigDict(env_file=ENV_FILES, extra="ignore", frozen=True)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=ENV_FILES, extra="ignore", frozen=True)
+
+    app_host: str = "0.0.0.0"
+    app_port: int = 8000
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    livekit_url: str = ""
+    livekit_api_key: SecretStr = SecretStr("")
+    livekit_api_secret: SecretStr = SecretStr("")
+    deepgram_api_key: SecretStr = SecretStr("")
+    groq_api_key: SecretStr = SecretStr("")
+    cartesia_api_key: SecretStr = SecretStr("")
+    stt_region: Literal["global", "us", "eu", "au", "in"] = "global"
+    stt_sample_rate: Literal[16000] = 16000
+    tts_sample_rate: Literal[24000] = 24000
+    max_concurrent_sessions: int = Field(5, ge=1, le=20)
+    max_session_duration_seconds: int = Field(900, ge=30, le=3600)
+    session_idle_timeout_seconds: int = Field(120, ge=10, le=900)
+    session_join_timeout_seconds: int = Field(30, ge=5, le=120)
+    reconnect_grace_seconds: int = Field(20, ge=3, le=120)
+    session_creations_per_minute_per_ip: int = Field(5, ge=1, le=60)
+    session_creations_per_minute: int = Field(20, ge=1, le=200)
+    provider_timeout_seconds: int = Field(15, ge=3, le=60)
+    enable_metrics: bool = True
+    enable_event_stream: bool = True
+    public_origin: str = ""
+    tts_voice_ids: tuple[str, ...] = ()
+    groq_models: tuple[str, ...] = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
+    frontend_dist: Path = Path("../frontend/dist")
+
+    @model_validator(mode="after")
+    def provider_constraints(self):
+        if self.livekit_url and not self.livekit_url.startswith(("wss://", "ws://")):
+            raise ValueError("LIVEKIT_URL must be a WebSocket URL")
+        if not self.groq_models or set(self.groq_models) - MODELS.keys():
+            raise ValueError("GROQ_MODELS must use supported Groq model IDs")
+        return self
+
+    def missing(self, defaults: SessionConfiguration) -> list[str]:
+        required = {
+            "LIVEKIT_URL": self.livekit_url,
+            "LIVEKIT_API_KEY": self.livekit_api_key.get_secret_value(),
+            "LIVEKIT_API_SECRET": self.livekit_api_secret.get_secret_value(),
+            "DEEPGRAM_API_KEY": self.deepgram_api_key.get_secret_value(),
+            "GROQ_API_KEY": self.groq_api_key.get_secret_value(),
+            "CARTESIA_API_KEY": self.cartesia_api_key.get_secret_value(),
+            "TTS_VOICE_ID": defaults.tts_voice_id,
+        }
+        return [name for name, value in required.items() if not value]
+
+    def voices(self, defaults: SessionConfiguration) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(voice for voice in (defaults.tts_voice_id, *self.tts_voice_ids) if voice)
+        )

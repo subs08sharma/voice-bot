@@ -1,0 +1,305 @@
+import asyncio
+import logging
+import sys
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+import uvicorn
+from fastapi import Body, FastAPI, Header, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
+
+from .config import MODELS, PHRASES, SessionConfiguration, SessionDefaults, Settings
+from .pipeline import AcknowledgementCache, build_pipeline
+from .sessions import LiveKitMedia, SessionError, SessionManager
+
+log = logging.getLogger(__name__)
+Authorization = Annotated[str, Header(max_length=160)]
+
+
+class CreateSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["direct", "group"] = "direct"
+    configuration: SessionConfiguration | None = None
+
+
+class ConfigurationUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1)
+    configuration: SessionConfiguration
+
+
+class ResetRequest(BaseModel):
+    expected_revision: int = Field(ge=1)
+
+
+class RequestSizeLimit:
+    def __init__(self, app, limit: int = 16384):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+        collected = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            collected.extend(message.get("body", b""))
+            if len(collected) > self.limit:
+                response = JSONResponse({"detail": "Request body exceeds 16 KiB"}, status_code=413)
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        async def read_body():
+            nonlocal collected
+            if collected is None:
+                return await receive()
+            body = bytes(collected)
+            collected = None
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, read_body, send)
+
+
+def capability(header: str) -> str:
+    scheme, _, value = header.partition(" ")
+    return value if scheme.lower() == "bearer" else ""
+
+
+def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
+    settings = settings or Settings()
+    defaults = (
+        defaults
+        if defaults is not None
+        else SessionConfiguration.model_validate(SessionDefaults().model_dump())
+    )
+    missing = settings.missing(defaults)
+    production_media = media is None
+    media = media if media is not None else LiveKitMedia(settings)
+    cache = AcknowledgementCache()
+
+    async def factory(runtime, config, revision, history):
+        return await build_pipeline(runtime, config, revision, history, cache)
+
+    manager = SessionManager(settings, defaults, media, pipeline_factory or factory)
+    manager.validate(defaults)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if production_media:
+            media.open()
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+            if production_media:
+                await media.close()
+
+    app = FastAPI(title="Voice AI playground", version="1.0", lifespan=lifespan)
+    app.add_middleware(RequestSizeLimit)
+    app.state.manager = manager
+
+    @app.exception_handler(SessionError)
+    async def session_error(_request, exc):
+        headers = {"Retry-After": "60"} if exc.status == 429 else None
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status, headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, exc):
+        entries = [{"loc": item["loc"], "msg": item["msg"]} for item in exc.errors()]
+        return JSONResponse({"detail": entries}, status_code=422)
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/ready")
+    async def ready():
+        status = "ready" if not missing else "credentials_required"
+        return JSONResponse(
+            {"status": status, "missing": missing}, status_code=503 if missing else 200
+        )
+
+    @app.get("/api/config/defaults")
+    async def api_defaults():
+        return defaults.model_dump()
+
+    @app.get("/api/config/capabilities")
+    async def capabilities():
+        return {
+            "models": {model: MODELS[model] for model in settings.groq_models},
+            "voices": settings.voices(defaults),
+            "acknowledgements": PHRASES,
+            "modes": ["direct"],
+            "missing": missing,
+            "metrics": settings.enable_metrics,
+            "events": settings.enable_event_stream,
+            "stt_region": settings.stt_region,
+            "config_schema": SessionConfiguration.model_json_schema(),
+            "update_mode": "idle_reconnect",
+        }
+
+    @app.post("/api/sessions", status_code=201)
+    async def create_session(
+        request: Request, body: Annotated[CreateSession | None, Body()] = None
+    ):
+        body = body or CreateSession()
+        if body.mode != "direct":
+            raise SessionError(422, "Group conversation is unavailable")
+        if missing:
+            raise SessionError(503, "Configure " + ", ".join(missing) + " on the server")
+        try:
+            result = await manager.create(
+                request.client.host if request.client else "unknown", body.configuration or defaults
+            )
+        except SessionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - external MediaService errors are private
+            log.warning("Session startup failed (%s)", type(exc).__name__)
+            raise SessionError(
+                502, "LiveKit room creation failed. Check deployment settings."
+            ) from None
+        return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session(session_id: str, authorization: Authorization = ""):
+        runtime = manager.get(session_id, capability(authorization))
+        return JSONResponse(runtime.snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/sessions/{session_id}/config", status_code=202)
+    async def configure(
+        session_id: str, body: ConfigurationUpdate, authorization: Authorization = ""
+    ):
+        runtime = manager.get(session_id, capability(authorization))
+        try:
+            manager.validate(body.configuration)
+        except SessionError:
+            runtime.emit(
+                "configuration.status", data={"state": "rejected", "revision": runtime.revision}
+            )
+            raise
+        return runtime.stage(body.configuration, body.expected_revision)
+
+    @app.post("/api/sessions/{session_id}/reset", status_code=202)
+    async def reset(session_id: str, body: ResetRequest, authorization: Authorization = ""):
+        runtime = manager.get(session_id, capability(authorization))
+        return runtime.stage(runtime.configuration, body.expected_revision, reset=True)
+
+    @app.delete("/api/sessions/{session_id}", status_code=202)
+    async def delete_session(session_id: str, authorization: Authorization = ""):
+        manager.get(session_id, capability(authorization)).request_close("user_left")
+        return {"state": "closing"}
+
+    @app.websocket("/api/sessions/{session_id}/events")
+    async def events(websocket: WebSocket, session_id: str):
+        origin = websocket.headers.get("origin")
+        if origin:
+            expected = settings.public_origin
+            if expected:
+                allowed = origin == expected
+            else:
+                allowed = urlsplit(origin).netloc == websocket.headers.get("host")
+            if not allowed:
+                await websocket.close(code=1008)
+                return
+        await websocket.accept()
+        try:
+            hello = await asyncio.wait_for(websocket.receive_json(), 3)
+            key = hello.get("capability") if isinstance(hello, dict) else None
+            runtime = manager.get(session_id, key if isinstance(key, str) else "")
+            if runtime.telemetry_clients >= 3:
+                await websocket.close(code=1013)
+                return
+        except WebSocketDisconnect:
+            return
+        except (SessionError, TimeoutError, ValueError):
+            await websocket.close(code=1008)
+            return
+        runtime.telemetry_clients += 1
+
+        async def send(body):
+            await asyncio.wait_for(websocket.send_json(body), 2)
+
+        cursor = -1
+        try:
+            while True:
+                if cursor != runtime.log.seq:
+                    batch = runtime.log.after(cursor) if settings.enable_event_stream else []
+                    cursor = runtime.log.seq
+                    await send(
+                        {
+                            "version": 1,
+                            "type": "snapshot",
+                            "snapshot": runtime.snapshot(),
+                            "events": batch[-128:],
+                        }
+                    )
+                if runtime.state == "closed":
+                    await websocket.close()
+                    return
+                try:
+                    await asyncio.wait_for(websocket.receive_text(), 0.35)
+                except TimeoutError:
+                    pass
+        except (WebSocketDisconnect, TimeoutError, RuntimeError):
+            pass
+        finally:
+            runtime.telemetry_clients -= 1
+
+    dist = settings.frontend_dist.resolve()
+    if (dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.split("/")[0] in {"api", "health", "ready", "assets"}:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        static_file = (dist / path).resolve()
+        if static_file.is_relative_to(dist) and static_file.is_file():
+            return FileResponse(static_file)
+        index = dist / "index.html"
+        if index.is_file():
+            return FileResponse(index, headers={"Cache-Control": "no-cache"})
+        return JSONResponse(
+            {"detail": "Start Vite in frontend/ or build the browser bundle."}, status_code=404
+        )
+
+    return app
+
+
+def app_factory():
+    settings = Settings()
+    logger.remove()
+    # SDK logs may include provider response bodies or conversations.
+    logger.disable("pipecat")
+    logger.add(sys.stderr, level=settings.log_level)
+    return create_app(settings)
+
+
+def run():
+    settings = Settings()
+    uvicorn.run(
+        "voice_platform.main:app_factory",
+        factory=True,
+        host=settings.app_host,
+        port=settings.app_port,
+        workers=1,
+        timeout_graceful_shutdown=12,
+        log_level=settings.log_level.lower(),
+        ws_max_size=8192,
+        ws_max_queue=4,
+    )
+
+
+if __name__ == "__main__":
+    run()

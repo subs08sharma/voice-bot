@@ -1,0 +1,185 @@
+import asyncio
+
+import pytest
+from fastapi.testclient import TestClient
+
+from voice_platform.config import SessionConfiguration, Settings
+from voice_platform.main import create_app
+from voice_platform.sessions import SessionError, SessionManager
+
+
+class Media:
+    def __init__(self):
+        self.rooms = set()
+
+    async def create(self, room):
+        self.rooms.add(room)
+        await asyncio.sleep(0)
+
+    async def delete(self, room):
+        self.rooms.discard(room)
+
+    def token(self, room, participant):
+        return f"join-{participant.id}"
+
+
+class Handle:
+    def __init__(self, history):
+        self.task = asyncio.create_task(asyncio.Event().wait())
+        self.idle = True
+        self.messages = history
+        self.stopped = False
+
+    async def ready(self):
+        pass
+
+    async def stop(self):
+        self.stopped = True
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+    def history(self):
+        return self.messages.copy()
+
+
+class Pipelines:
+    def __init__(self):
+        self.handles = {}
+        self.fail_revision = None
+
+    async def __call__(self, runtime, _config, revision, history):
+        if revision == self.fail_revision:
+            raise ConnectionError("synthetic provider failure")
+        handle = Handle(history)
+        self.handles[runtime.session.id] = handle
+        return handle
+
+
+def settings(**kwargs):
+    return Settings(
+        livekit_url="wss://example.invalid",
+        livekit_api_key="fake",
+        livekit_api_secret="fake-signing-key-32-characters-long",
+        deepgram_api_key="fake",
+        groq_api_key="fake",
+        cartesia_api_key="fake",
+        **kwargs,
+    )
+
+
+async def until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+
+async def test_concurrent_isolation_admission_and_cleanup():
+    media, pipelines = Media(), Pipelines()
+    config = SessionConfiguration(tts_voice_id="test")
+    manager = SessionManager(settings(max_concurrent_sessions=2), config, media, pipelines)
+    results = await asyncio.gather(
+        *(manager.create("local", config) for _ in range(3)), return_exceptions=True
+    )
+    first, second, failure = results
+    assert isinstance(failure, SessionError) and failure.status == 503
+    assert first["room"] != second["room"]
+    assert first["human_id"] != second["human_id"]
+    with pytest.raises(SessionError, match="Session unavailable"):
+        manager.get(first["session_id"], second["capability"])
+    a, b = [manager.get(item["session_id"], item["capability"]) for item in (first, second)]
+    await until(lambda: a.state == b.state == "active")
+    pipelines.handles[a.session.id].messages.append({"role": "user", "content": "private"})
+    assert not pipelines.handles[b.session.id].messages
+    a.created_at -= 901
+    a.wake.set()
+    await until(lambda: a.session.id not in manager.allocator.sessions)
+    assert a.session.room.id not in media.rooms
+    await manager.shutdown()
+    assert pipelines.handles[b.session.id].stopped and not media.rooms
+
+
+async def test_revision_waits_then_applies_and_failing_update_rolls_back():
+    media, pipelines = Media(), Pipelines()
+    config = SessionConfiguration(tts_voice_id="test")
+    manager = SessionManager(settings(), config, media, pipelines)
+    result = await manager.create("local", config)
+    runtime = manager.get(result["session_id"], result["capability"])
+    try:
+        await until(lambda: runtime.state == "active")
+        initial = pipelines.handles[runtime.session.id]
+        initial.messages.append({"role": "user", "content": "keep me"})
+        initial.idle = False
+        second = config.model_copy(update={"eager_enabled": False})
+        assert runtime.stage(second, 1)["state"] == "pending"
+        await asyncio.sleep(0.25)
+        assert runtime.revision == 1
+        initial.idle = True
+        await until(lambda: runtime.revision == 2)
+        assert initial.stopped
+        assert pipelines.handles[runtime.session.id].messages == initial.messages
+        with pytest.raises(SessionError, match="already pending"):
+            runtime.stage(config, 1)
+        pipelines.fail_revision = 3
+        runtime.stage(config, 2)
+        await until(lambda: runtime.configuration_status["state"] == "failed")
+        assert runtime.revision == 2 and runtime.configuration == second
+        runtime.stage(second, 2, reset=True)
+        await until(lambda: runtime.revision == 4)
+        assert not pipelines.handles[runtime.session.id].messages
+    finally:
+        await manager.shutdown()
+
+
+def test_api_capabilities_websocket_and_cross_session_isolation():
+    media, pipelines = Media(), Pipelines()
+    config = SessionConfiguration(tts_voice_id="test")
+    with TestClient(create_app(settings(), config, media, pipelines)) as client:
+        assert client.get("/ready").status_code == 200
+        assert client.post("/api/sessions", json={"mode": "group"}).status_code == 422
+        assert client.post("/api/sessions", content=b"x" * 17000).status_code == 413
+        session = client.post("/api/sessions", json={}).json()
+        url = f"/api/sessions/{session['session_id']}"
+        assert client.get(url).status_code == 404
+        assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 404
+        headers = {"Authorization": f"Bearer {session['capability']}"}
+        assert client.get(url, headers=headers).status_code == 200
+        with client.websocket_connect(url + "/events") as websocket:
+            websocket.send_json({"capability": session["capability"]})
+            envelope = websocket.receive_json()
+            assert envelope["version"] == 1
+            assert envelope["snapshot"]["session_id"] == session["session_id"]
+            assert "capability" not in envelope["snapshot"]
+        assert client.delete(url, headers=headers).status_code == 202
+    assert not media.rooms
+
+
+def test_rate_limit_and_missing_keys():
+    config = SessionConfiguration(tts_voice_id="test")
+    with TestClient(
+        create_app(settings(session_creations_per_minute_per_ip=1), config, Media(), Pipelines())
+    ) as client:
+        assert client.post("/api/sessions").status_code == 201
+        assert client.post("/api/sessions").status_code == 429
+    with TestClient(create_app(Settings(), SessionConfiguration(), Media(), Pipelines())) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 503
+        assert client.post("/api/sessions").status_code == 503
+
+
+def test_livekit_join_grants_have_no_cross_room_permissions():
+    from livekit import api
+
+    from voice_platform.domain import Participant
+    from voice_platform.sessions import LiveKitMedia
+
+    config = settings()
+    token = LiveKitMedia(config).token(
+        "isolated-room", Participant("participant", "human", "Tester")
+    )
+    claims = api.TokenVerifier("fake", "fake-signing-key-32-characters-long").verify(token)
+    grant = claims.video
+    assert claims.identity == "participant"
+    assert grant.room == "isolated-room" and grant.room_join
+    assert grant.can_publish_sources == ["microphone"]
+    assert grant.can_publish_data is False
+    assert not grant.room_admin and not grant.room_record and not grant.room_create
