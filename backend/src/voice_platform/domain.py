@@ -24,6 +24,7 @@ class AgentDefinition:
 class ConversationRoom:
     id: str
     participants: tuple[Participant, ...]
+    mode: Literal["direct", "group"] = "direct"
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,5 +55,14 @@ class DirectConversationStrategy:
 
 
 class GroupConversationStrategy:
+    def __init__(self, maximum_humans: int = 4):
+        self.maximum_humans = maximum_humans
+
     def validate(self, room: ConversationRoom) -> None:
-        raise ValueError("Group conversation is unavailable")
+        roles = [participant.role for participant in room.participants]
+        if roles.count("agent") != 1 or not 1 <= roles.count("human") <= self.maximum_humans:
+            raise ValueError(
+                "A group conversation requires one agent and an admitted set of humans"
+            )
+        if len({participant.id for participant in room.participants}) != len(roles):
+            raise ValueError("Participant identities must be unique")

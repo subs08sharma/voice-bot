@@ -22,6 +22,12 @@ class Media:
         self.rooms.add(room)
         await asyncio.sleep(0)
 
+    async def create_group(self, room, _maximum):
+        await self.create(room)
+
+    async def remove_participant(self, _room, _identity):
+        pass
+
     async def delete(self, room):
         self.rooms.discard(room)
 
@@ -149,7 +155,7 @@ def test_api_capabilities_websocket_and_cross_session_isolation():
     config = SessionConfiguration(tts_voice_id="test")
     with TestClient(create_app(settings(), config, media, pipelines)) as client:
         assert client.get("/ready").status_code == 200
-        assert client.post("/api/sessions", json={"mode": "group"}).status_code == 422
+        assert client.get("/api/config/capabilities").json()["modes"] == ["direct", "group"]
         assert client.post("/api/sessions", content=b"x" * 17000).status_code == 413
         session = client.post("/api/sessions", json={}).json()
         url = f"/api/sessions/{session['session_id']}"

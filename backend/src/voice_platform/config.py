@@ -118,6 +118,25 @@ def default_stt(provider: STTProvider) -> STTConfiguration:
     return DeepgramSTTConfiguration() if provider == "deepgram" else CartesiaSTTConfiguration()
 
 
+class GroupConfiguration(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    agent_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)
+    ] = "Alex"
+    agent_aliases: tuple[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)], ...
+    ] = Field(("assistant",), max_length=8)
+    response_policy: Literal["explicit", "contextual", "open"] = "contextual"
+    ambiguous_classifier_enabled: bool = False
+    floor_settling_ms: int = Field(100, ge=0, le=1000)
+    response_intent_ms: int = Field(4000, ge=500, le=15000)
+    interruption_policy: Literal["sustained", "directed", "disabled"] = "sustained"
+    interruption_speech_ms: int = Field(450, ge=150, le=3000)
+    speculation_enabled: bool = True
+    speculation_invalidation: Literal["conservative"] = "conservative"
+
+
 class SessionConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
@@ -150,6 +169,7 @@ class SessionConfiguration(BaseModel):
     enable_cached_acknowledgements: bool = False
     acknowledgement_delay_ms: int = Field(600, ge=200, le=2500)
     acknowledgement_phrases: tuple[str, ...] = Field(PHRASES, min_length=1, max_length=4)
+    group: GroupConfiguration = Field(default_factory=GroupConfiguration)
 
     @model_validator(mode="before")
     @classmethod
@@ -206,6 +226,8 @@ class Settings(BaseSettings):
     stt_sample_rate: int = Field(16000, ge=16000, le=16000)
     tts_sample_rate: int = Field(24000, ge=24000, le=24000)
     max_concurrent_sessions: int = Field(5, ge=1, le=20)
+    max_group_participants: int = Field(4, ge=2, le=16)
+    max_concurrent_humans: int = Field(12, ge=1, le=100)
     cartesia_stt_concurrency: int = Field(8, ge=1)
     cartesia_tts_concurrency: int = Field(2, ge=1)
     deepgram_stt_concurrency: int = Field(5, ge=1)
@@ -215,6 +237,8 @@ class Settings(BaseSettings):
     reconnect_grace_seconds: int = Field(20, ge=3, le=120)
     session_creations_per_minute_per_ip: int = Field(5, ge=1, le=60)
     session_creations_per_minute: int = Field(20, ge=1, le=200)
+    group_joins_per_minute_per_ip: int = Field(20, ge=1, le=200)
+    group_joins_per_minute: int = Field(80, ge=1, le=800)
     provider_timeout_seconds: int = Field(15, ge=3, le=60)
     enable_metrics: bool = True
     enable_event_stream: bool = True

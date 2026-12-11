@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .config import (
     MODELS,
@@ -23,10 +23,16 @@ from .config import (
     default_stt,
 )
 from .pipeline import AcknowledgementCache, build_pipeline
-from .sessions import LiveKitMedia, SessionError, SessionManager
+from .sessions import GroupRoomRuntime, LiveKitMedia, SessionError, SessionManager
 
 log = logging.getLogger(__name__)
 Authorization = Annotated[str, Header(max_length=160)]
+DisplayName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=40, pattern=r"^[^\p{Cc}\p{Cf}]+$"
+    ),
+]
 
 
 class CreateSession(BaseModel):
@@ -34,6 +40,14 @@ class CreateSession(BaseModel):
 
     mode: Literal["direct", "group"] = "direct"
     configuration: SessionConfiguration | None = None
+    display_name: DisplayName = "Host"
+
+
+class JoinRoom(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    invite: str = Field(min_length=20, max_length=64)
+    display_name: DisplayName
 
 
 class ConfigurationUpdate(BaseModel):
@@ -97,6 +111,10 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     cache = AcknowledgementCache()
 
     async def factory(runtime, config, revision, history):
+        if isinstance(runtime, GroupRoomRuntime):
+            from .group_pipeline import build_group_pipeline
+
+            return await build_group_pipeline(runtime, config, revision, cache)
         return await build_pipeline(runtime, config, revision, history, cache)
 
     manager = SessionManager(settings, defaults, media, pipeline_factory or factory)
@@ -163,7 +181,8 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             },
             "voices": settings.voices(defaults),
             "acknowledgements": PHRASES,
-            "modes": ["direct"],
+            "modes": ["direct", "group"],
+            "max_group_participants": settings.max_group_participants,
             "missing": settings.missing_shared(defaults),
             "room_limit": settings.room_limit,
             "metrics": settings.enable_metrics,
@@ -178,15 +197,16 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
         request: Request, body: Annotated[CreateSession | None, Body()] = None
     ):
         body = body or CreateSession()
-        if body.mode != "direct":
-            raise SessionError(422, "Group conversation is unavailable")
         config = body.configuration or defaults
         required = settings.missing(config)
         if required:
             raise SessionError(503, "Configure " + ", ".join(required) + " on the server")
         try:
             result = await manager.create(
-                request.client.host if request.client else "unknown", config
+                request.client.host if request.client else "unknown",
+                config,
+                mode=body.mode,
+                display_name=body.display_name,
             )
         except SessionError:
             raise
@@ -197,6 +217,49 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             ) from None
         return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/sessions/join", status_code=201)
+    async def join_session(request: Request, body: JoinRoom):
+        result = manager.join(
+            request.client.host if request.client else "unknown", body.invite, body.display_name
+        )
+        return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store"})
+
+    def group_member(session_id, authorization):
+        key = capability(authorization)
+        runtime = manager.get(session_id, key)
+        if not isinstance(runtime, GroupRoomRuntime):
+            raise SessionError(404, "Group room unavailable")
+        return runtime, runtime.participant_for(key)
+
+    @app.post("/api/sessions/{session_id}/reconnect")
+    async def reconnect(session_id: str, authorization: Authorization = ""):
+        runtime, member = group_member(session_id, authorization)
+        if runtime.close_reason or (
+            member.deadline and member.deadline <= asyncio.get_running_loop().time()
+        ):
+            raise SessionError(404, "Session unavailable")
+        return JSONResponse(
+            manager.connection(runtime, member.person, capability(authorization)),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/sessions/{session_id}/address", status_code=202)
+    async def address_agent(session_id: str, authorization: Authorization = ""):
+        runtime, member = group_member(session_id, authorization)
+        if (
+            not member.connected
+            or not runtime.coordinator
+            or not runtime.coordinator.invite(member.person.id)
+        ):
+            raise SessionError(409, "The participant stream is unavailable")
+        return {"state": "addressed"}
+
+    @app.delete("/api/sessions/{session_id}/participant", status_code=202)
+    async def leave_room(session_id: str, authorization: Authorization = ""):
+        runtime, member = group_member(session_id, authorization)
+        runtime.leave(member.person.id)
+        return {"state": "left"}
+
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: str, authorization: Authorization = ""):
         runtime = manager.get(session_id, capability(authorization))
@@ -206,7 +269,7 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     async def configure(
         session_id: str, body: ConfigurationUpdate, authorization: Authorization = ""
     ):
-        runtime = manager.get(session_id, capability(authorization))
+        runtime = manager.get(session_id, capability(authorization), host=True)
         try:
             return manager.configure(runtime, body.configuration, body.expected_revision)
         except SessionError:
@@ -217,14 +280,14 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
 
     @app.post("/api/sessions/{session_id}/reset", status_code=202)
     async def reset(session_id: str, body: ResetRequest, authorization: Authorization = ""):
-        runtime = manager.get(session_id, capability(authorization))
+        runtime = manager.get(session_id, capability(authorization), host=True)
         if runtime.configuration is None:
             raise SessionError(409, "Reset requires an effective configuration")
         return runtime.stage(runtime.configuration, body.expected_revision, reset=True)
 
     @app.delete("/api/sessions/{session_id}", status_code=202)
     async def delete_session(session_id: str, authorization: Authorization = ""):
-        manager.get(session_id, capability(authorization)).request_close("user_left")
+        manager.get(session_id, capability(authorization), host=True).request_close("user_left")
         return {"state": "closing"}
 
     @app.websocket("/api/sessions/{session_id}/events")
@@ -244,7 +307,7 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             hello = await asyncio.wait_for(websocket.receive_json(), 3)
             key = hello.get("capability") if isinstance(hello, dict) else None
             runtime = manager.get(session_id, key if isinstance(key, str) else "")
-            if runtime.telemetry_clients >= 3:
+            if runtime.telemetry_clients >= runtime.telemetry_limit:
                 await websocket.close(code=1013)
                 return
         except WebSocketDisconnect:
@@ -271,7 +334,7 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
                             "events": batch[-128:],
                         }
                     )
-                if runtime.state == "closed":
+                if runtime.state == "closed" or not runtime.authorized(key):
                     await websocket.close()
                     return
                 try:

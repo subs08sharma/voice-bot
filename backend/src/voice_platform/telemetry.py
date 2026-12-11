@@ -86,7 +86,18 @@ class SessionMetrics:
         elif kind == "llm.usage":
             self.usage_tokens += int(event.data.get("total_tokens") or 0)
         if not event.turn_id or not kind.startswith(
-            ("speech.", "stt.", "llm.", "speculation.", "tts.", "output.", "ack.", "turn.")
+            (
+                "speech.",
+                "stt.",
+                "llm.",
+                "speculation.",
+                "tts.",
+                "output.",
+                "ack.",
+                "turn.",
+                "floor.",
+                "response.",
+            )
         ):
             return
         if event.turn_id not in self.turns and len(self.turns) >= 100:
@@ -99,8 +110,15 @@ class SessionMetrics:
         if kind not in ("stt.update", "llm.text", "tts.text"):
             times.setdefault(kind, event.at_ms)
         if kind == "stt.start":
+            row["participant_id"] = event.participant_id
             row["stt_provider"] = event.data.get("provider")
             row["stt_model"] = event.data.get("model")
+        elif kind == "floor.granted":
+            row["floor_wait_ms"] = round(event.data["wait_ms"], 2)
+        elif kind == "response.decision":
+            row["response_eligible"] = event.data["eligible"]
+            row["response_reason"] = event.data["reason"]
+            row["classification_ms"] = event.data.get("classification_ms")
         if event.generation_id:
             generations = row["generations"]
             if event.generation_id not in generations and len(generations) >= 20:

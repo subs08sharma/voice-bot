@@ -66,6 +66,11 @@ class TurnStreamInstrumentation:
             await super()._process_message(message)
 
     async def _stream_connected(self):
+        if getattr(self.state, "participant_stream", False):
+            await self._end_turn_cut_short()
+            self.stream_open = True
+            self.state.connected()
+            return
         await self._end_turn_cut_short()
         if self.turn_boundary is not None:
             async with asyncio.timeout(2):
@@ -89,6 +94,10 @@ class TurnStreamInstrumentation:
             self.event_epoch.reset(token)
 
     def _observe_turn(self, event, text, data):
+        if getattr(self.state, "participant_stream", False):
+            self.state.observe_turn(event, text, data)
+            self.provider_turn_open = event != "end"
+            return
         details = {"provider": self.state.config.stt.provider, "model": self.state.config.stt.model}
         if event == "start":
             self.state.start()
@@ -117,6 +126,14 @@ class TurnStreamInstrumentation:
         await super().push_frame(frame, direction)
 
     async def _end_turn_cut_short(self):
+        if getattr(self.state, "participant_stream", False):
+            if self.stream_open:
+                self.state.disconnected()
+            self.stream_open = self.provider_turn_open = False
+            self._turn_transcript = ""
+            await self._cancel_eager_end_of_turn()
+            await super()._end_turn_cut_short()
+            return
         if not (self.stream_open or self.provider_turn_open or self.state.open_turn):
             return
 
@@ -244,7 +261,8 @@ def make_stt(state: "TurnState") -> TaggedCartesia | TaggedFlux:
     common = {
         "sample_rate": settings.stt_sample_rate,
         "enable_eager_end_of_turn": config.eager_enabled,
-        "should_interrupt": config.enable_interruption,
+        "should_interrupt": config.enable_interruption
+        and not getattr(state, "participant_stream", False),
     }
     if stt.provider == "deepgram":
         return TaggedFlux(

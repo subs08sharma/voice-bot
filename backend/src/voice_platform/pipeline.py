@@ -358,6 +358,9 @@ class VoiceLLMInstrumentation:
             generation.first_text = True
             self.state.emit("llm.first_speakable", generation=generation)
         if speakable:
+            observer = getattr(self.state, "observe_generated", None)
+            if observer:
+                observer(generation, speakable)
             await super()._push_llm_text(speakable)
 
     async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
@@ -396,7 +399,7 @@ class InstrumentedGroq(VoiceLLMInstrumentation, GroqLLMService):
     pass
 
 
-def make_llm(state: TurnState):
+def make_llm(state: TurnState, *, openrouter=InstrumentedOpenRouter, groq=InstrumentedGroq):
     config, settings = state.config, state.runtime.settings
     common = {
         "model": config.llm_model,
@@ -404,7 +407,7 @@ def make_llm(state: TurnState):
         "temperature": config.llm_temperature,
     }
     if settings.llm_backend == "groq":
-        return InstrumentedGroq(
+        return groq(
             state,
             api_key=settings.groq_api_key.get_secret_value(),
             settings=GroqLLMService.Settings(
@@ -434,7 +437,7 @@ def make_llm(state: TurnState):
         allow_fallbacks=config.llm_allow_fallbacks,
         require_parameters=True,
     )
-    return InstrumentedOpenRouter(
+    return openrouter(
         state,
         api_key=settings.openrouter_api_key.get_secret_value(),
         settings=OpenRouterLLMService.Settings(
@@ -545,6 +548,25 @@ class InstrumentedCartesia(CartesiaTTSService):
                     data={"audio_ms": audio_ms, "real_time_factor": synthesis_ms / audio_ms},
                 )
         await super().append_to_audio_context(context_id, frame)
+
+
+def make_tts(state: TurnState):
+    config, settings = state.config, state.runtime.settings
+    return InstrumentedCartesia(
+        state,
+        api_key=settings.cartesia_api_key.get_secret_value(),
+        sample_rate=settings.tts_sample_rate,
+        encoding="pcm_s16le",
+        container="raw",
+        text_aggregation_mode=TextAggregationMode(config.tts_text_aggregation),
+        max_buffer_delay_ms=config.tts_buffer_ms,
+        settings=CartesiaTTSService.Settings(
+            voice=config.tts_voice_id,
+            model=config.tts_model,
+            language=config.tts_language,
+            generation_config=GenerationConfig(speed=config.tts_speed),
+        ),
+    )
 
 
 @dataclass
@@ -799,21 +821,7 @@ async def build_pipeline(
         )
     stt = make_stt(state)
     llm = make_llm(state)
-    tts = InstrumentedCartesia(
-        state,
-        api_key=settings.cartesia_api_key.get_secret_value(),
-        sample_rate=settings.tts_sample_rate,
-        encoding="pcm_s16le",
-        container="raw",
-        text_aggregation_mode=TextAggregationMode(config.tts_text_aggregation),
-        max_buffer_delay_ms=config.tts_buffer_ms,
-        settings=CartesiaTTSService.Settings(
-            voice=config.tts_voice_id,
-            model=config.tts_model,
-            language=config.tts_language,
-            generation_config=GenerationConfig(speed=config.tts_speed),
-        ),
-    )
+    tts = make_tts(state)
     policy = (
         EagerUserTurnStrategies(
             enable_interruptions=config.enable_interruption,
