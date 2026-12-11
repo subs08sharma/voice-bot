@@ -155,6 +155,7 @@ class TurnState:
         if speculation_only and (not generation.speculative or generation.committed):
             return
         generation.cancelled = True
+        self.runtime.clear_assistant_draft(generation.identity.id)
         if generation.speculative and not generation.committed:
             self.emit(
                 "speculation.cancelled", generation=generation, data={"reason": self.cancel_reason}
@@ -178,6 +179,7 @@ class TurnState:
             or self.output_drained.is_set()
         ):
             return
+        self.runtime.clear_assistant_draft(generation.identity.id)
         self.emit(
             "turn.completed" if generation.published else "turn.aborted", generation=generation
         )
@@ -403,7 +405,7 @@ def make_llm(state: TurnState, *, openrouter=InstrumentedOpenRouter, groq=Instru
     config, settings = state.config, state.runtime.settings
     common = {
         "model": config.llm_model,
-        "system_instruction": config.system_prompt,
+        "system_instruction": config.reply_instruction(),
         "temperature": config.llm_temperature,
     }
     if settings.llm_backend == "groq":
@@ -501,12 +503,17 @@ class InstrumentedCartesia(CartesiaTTSService):
             if (
                 generation is None
                 or generation.cancelled
+                or not generation.committed
                 or generation is not self.state.generation
             ):
                 return
-            if isinstance(frame, LLMTextFrame) and frame.text.strip() and not generation.released:
-                generation.released = True
-                self.state.emit("llm.released", generation=generation)
+            if isinstance(frame, LLMTextFrame):
+                if frame.text.strip() and not generation.released:
+                    generation.released = True
+                    self.state.emit("llm.released", generation=generation)
+                self.state.runtime.append_assistant_draft(
+                    generation.identity.id, generation.identity.turn_id, frame.text
+                )
         await super().process_frame(frame, direction)
 
     async def run_tts(self, text, context_id):
@@ -768,6 +775,7 @@ class RunningPipeline:
 
     async def stop(self):
         self.state.accept_input = False
+        self.state.runtime.clear_assistant_draft()
         self.state.cancel_reason = "pipeline_stopped"
         self.state.cancel(speculation_only=True)
         if not self.task.done():
@@ -865,6 +873,7 @@ async def build_pipeline(
                     "speaker": "agent",
                     "text": text,
                     "turn_id": generation.identity.turn_id if generation else None,
+                    "generation_id": generation.identity.id if generation else None,
                     "interrupted": message.interrupted,
                 }
             )

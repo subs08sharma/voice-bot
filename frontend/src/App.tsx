@@ -21,6 +21,7 @@ export function App() {
   const [copied, setCopied] = useState(false)
   const endTranscript = useRef<HTMLDivElement>(null)
   const endText = conversation.snapshot?.transcript.at(-1)?.text
+  const assistantDraft = conversation.connection ? conversation.snapshot?.assistant_draft : null
   const partial = conversation.snapshot?.partial
   const streams = conversation.snapshot?.group?.streams
 
@@ -50,7 +51,8 @@ export function App() {
     return () => { active = false; media.removeEventListener('devicechange', enumerate) }
   }, [conversation.mediaState])
 
-  useEffect(() => { endTranscript.current?.scrollIntoView({ block: 'nearest' }) }, [endText, partial, streams])
+  useEffect(() => { endTranscript.current?.scrollIntoView({ block: 'nearest' }) },
+    [endText, partial, streams, assistantDraft?.text])
 
   const session = conversation.snapshot
   const current = conversation.connection
@@ -166,15 +168,19 @@ export function App() {
             {session?.configuration && <small>Revision {session.effective_revision} · {session.configuration.eager_enabled ? 'Eager' : 'Baseline'}</small>}
           </div>
           <div className="transcript" aria-label="Conversation transcript" role="log" aria-live="polite">
-            {!endText && !partial && partials.length === 0 && <div className="empty">
+            {!endText && !assistantDraft && !partial && partials.length === 0 && <div className="empty">
               <div className="empty-mark"><Waves size={32} strokeWidth={1.3} /></div>
               <h3>{connected ? session?.state === 'active' ? 'Ready when you are' : 'Connecting to the agent' : 'Start a conversation'}</h3>
               <p>{connected ? 'Speak into your microphone. The transcript and timings will appear here.' : 'Choose your settings, then join with your microphone.'}</p>
             </div>}
-            {session?.transcript.filter(line => line.text).map((line, index) => <div className={`transcript-line ${line.speaker}`} key={line.seq ?? `${line.turn_id}-${index}`}>
+            {session?.transcript.filter(line => line.text).map((line, index) => <div className={`transcript-line ${line.speaker}`} key={line.generation_id ?? line.seq ?? `${line.turn_id}-${index}`}>
               <small>{line.display_name ?? (line.speaker === 'human' ? 'You' : agentName)}{line.interrupted ? ' · interrupted' : ''}</small>
               <p>{line.text}</p>
             </div>)}
+            {assistantDraft && !session?.transcript.some(line => line.generation_id === assistantDraft.generation_id) &&
+              <div className="transcript-line partial" key={assistantDraft.generation_id} aria-live="off">
+                <small>{agentName} · live</small><p>{assistantDraft.text}</p>
+              </div>}
             {current && partial && <div className="transcript-line human partial"><small>You · partial</small><p>{partial}</p></div>}
             {partials.map(([id, stream]) => <div key={id} className="transcript-line human partial">
               <small>{roster.find(person => person.id === id)?.name ?? id} · partial</small><p>{stream.partial}</p>

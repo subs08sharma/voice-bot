@@ -81,6 +81,18 @@ export type Capabilities = {
   stt_region: string
 }
 
+export type CatalogVoice = {
+  id: string
+  name: string
+  locales: string[]
+  preview_url: string | null
+}
+
+export type VoiceCatalog = {
+  status: 'ready' | 'stale' | 'unavailable'
+  voices: CatalogVoice[]
+}
+
 export type Connection = {
   session_id: string
   room: string
@@ -200,8 +212,10 @@ export type Snapshot = {
   configuration: Configuration | null
   desired_configuration: Configuration
   configuration_status: { state: string; revision: number; reason?: string; pending_participants?: string[] }
-  transcript: { speaker: 'human' | 'agent'; text: string; turn_id: string; interrupted?: boolean
+  transcript: { speaker: 'human' | 'agent'; text: string; turn_id: string | null; interrupted?: boolean
+    generation_id?: string | null
     participant_id?: string; display_name?: string; seq?: number }[]
+  assistant_draft?: { generation_id: string; turn_id: string; text: string } | null
   partial: string
   metrics: {
     enabled: boolean

@@ -8,6 +8,8 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
+from unicodedata import category
+from unicodedata import normalize as unicode_normalize
 from uuid import uuid4
 
 from .config import GroupConfiguration, SessionConfiguration
@@ -92,8 +94,22 @@ FOLLOW_UP = re.compile(
     r"summarize|expand|give)\b|could you (?:explain|clarify|expand)\b)",
     re.IGNORECASE,
 )
-DIRECTED = re.compile(r"^(?:(?:hey|hi|okay|ok|thanks)\s+)?(.+)", re.IGNORECASE)
-BACKCHANNEL = re.compile(r"^(?:uh huh|mm hmm|mhm|yeah|yep|right|okay|ok|sure|thanks|yes|no)$")
+DIRECTED = re.compile(r"^(?:(?:hey|hi|okay|ok|thanks|हे|नमस्ते|सुनो)\s+)?(.+)", re.IGNORECASE)
+BACKCHANNEL = re.compile(
+    r"^(?:uh huh|mm hmm|mhm|yeah|yep|right|okay|ok|sure|thanks|yes|no|हाँ|हां|जी|ठीक है)$"
+)
+HINDI_QUESTION = re.compile(
+    r"(?:^|\s)(?:क्या|क्यों|कैसे|कब|कहाँ|कहां|कौन|कितना|कितने|कितनी|किसने)(?:\s|$)"
+)
+HINDI_FOLLOW_UP = re.compile(
+    r"^(?:(?:और|तो|लेकिन) )?(?:क्यों|कैसे|उसका क्या|इसके बारे में|इसका मतलब क्या)"
+    r"(?: |$)|^(?:और |तो )?(?:थोड़ा और बताइए|और समझाइए|और बताओ)(?: |$)"
+)
+HINDI_ADDRESS = re.compile(
+    r"^(?:क्या|क्यों|कैसे|कब|कहाँ|कहां|कौन|कितना|कितने|कितनी|आप|तुम|बताओ|बताइए|"
+    r"समझाओ|समझाइए|रुको|रुकिए|सुनो|सुनिए|कृपया)(?: |$)"
+)
+SPOKEN_ALIASES = {"alex": ("एलेक्स", "अलेक्स"), "assistant": ("असिस्टेंट",)}
 INVITATION = re.compile(
     r"^(?:(?:what|how) (?:do you|about you)|any (?:thoughts|ideas)|"
     r"does anyone|can anyone|what (?:does everyone|should we))\b",
@@ -102,12 +118,23 @@ INVITATION = re.compile(
 
 
 def normalize(text: str) -> str:
-    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+    value = unicode_normalize("NFC", text.casefold())
+    return " ".join(
+        "".join(
+            character if character.isalnum() or category(character).startswith("M") else " "
+            for character in value
+            if character not in "\u200c\u200d"
+        ).split()
+    )
+
+
+def is_question(text: str) -> bool:
+    return bool(QUESTION.search(text.strip()) or HINDI_QUESTION.search(normalize(text)))
 
 
 def matching_transcripts(eager: str, final: str) -> bool:
     def canonical(text):
-        return " ".join(text.casefold().split()).rstrip(" .?!")
+        return " ".join(unicode_normalize("NFC", text.casefold()).split()).rstrip(" .?!।")
 
     return canonical(eager) == canonical(final)
 
@@ -125,6 +152,10 @@ class AddresseeDetector:
                 return True
             if leading == name or normalized.endswith(" " + name) and re.search(r"[,?!]", text):
                 return True
+            if leading.startswith(name + " "):
+                remainder = leading[len(name) + 1 :]
+                if HINDI_ADDRESS.match(remainder) or HINDI_QUESTION.search(remainder):
+                    return True
             if re.match(
                 rf"{re.escape(name)}\s+(?:can|could|would|should|will|please|what|how|why|"
                 r"when|where|tell|explain|summarize|stop|wait|hold|actually|give|do)\b",
@@ -140,13 +171,17 @@ class ResponsePolicy:
     def __init__(self, config: GroupConfiguration, detector: AddresseeDetector | None = None):
         self.config = config
         self.detector = detector or AddresseeDetector()
+        configured = (config.agent_name, *config.agent_aliases)
+        self.agent_names = configured + tuple(
+            alias for name in configured for alias in SPOKEN_ALIASES.get(normalize(name), ())
+        )
 
     def decide(self, text, other_names, invited, recent, asked_question) -> Decision:
         if not normalize(text):
             return Decision(False, "unknown", "empty_transcript")
         if invited:
             return Decision(True, "agent", "ui_invitation")
-        agent = self.detector.named(text, (self.config.agent_name, *self.config.agent_aliases))
+        agent = self.detector.named(text, self.agent_names)
         human = self.detector.named(text, other_names)
         if agent and human:
             return Decision(False, "unknown", "conflicting_names")
@@ -156,20 +191,21 @@ class ResponsePolicy:
             return Decision(True, "agent", "agent_named")
         if self.config.response_policy == "explicit":
             return Decision(False, "unknown", "explicit_address_required")
-        question = QUESTION.search(text.strip())
-        if recent and (
-            question and FOLLOW_UP.search(text.strip()) or asked_question and not question
-        ):
+        question = is_question(text)
+        follow_up = (question and FOLLOW_UP.search(text.strip())) or HINDI_FOLLOW_UP.search(
+            normalize(text)
+        )
+        if recent and (follow_up or asked_question and not question):
             return Decision(True, "agent", "contextual_follow_up")
-        if self.config.response_policy == "open" and QUESTION.search(text.strip()):
+        if self.config.response_policy == "open" and question:
             return Decision(True, "room", "open_room_question")
-        if QUESTION.search(text.strip()) or INVITATION.search(text.strip()):
+        if question or INVITATION.search(text.strip()):
             return Decision(False, "unknown", "ambiguous_question")
         return Decision(False, "unknown", "ordinary_conversation")
 
     def directed(self, text, other_names, invited):
         return invited or (
-            self.detector.named(text, (self.config.agent_name, *self.config.agent_aliases))
+            self.detector.named(text, self.agent_names)
             and not self.detector.named(text, other_names)
         )
 
@@ -1067,7 +1103,7 @@ class GroupConversationCoordinator:
                 )
                 self.append(entry)
                 if self.delivered and not interrupted:
-                    self.recent = (request.origin.participant, event.at_ms, "?" in self.delivered)
+                    self.recent = (request.origin.participant, event.at_ms, is_question(self.delivered))
                 kind = (
                     "turn.interrupted"
                     if interrupted

@@ -1,14 +1,15 @@
 import asyncio
 import logging
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+import httpx
 import uvicorn
 from fastapi import Body, FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -24,6 +25,7 @@ from .config import (
 )
 from .pipeline import AcknowledgementCache, build_pipeline
 from .sessions import GroupRoomRuntime, LiveKitMedia, SessionError, SessionManager
+from .voices import CartesiaVoiceCatalog, Voice
 
 log = logging.getLogger(__name__)
 Authorization = Annotated[str, Header(max_length=160)]
@@ -98,7 +100,7 @@ def capability(header: str) -> str:
     return value if scheme.lower() == "bearer" else ""
 
 
-def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
+def create_app(settings=None, defaults=None, media=None, pipeline_factory=None, voice_catalog=None):
     settings = settings or Settings()
     defaults = (
         defaults
@@ -117,7 +119,10 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             return await build_group_pipeline(runtime, config, revision, cache)
         return await build_pipeline(runtime, config, revision, history, cache)
 
-    manager = SessionManager(settings, defaults, media, pipeline_factory or factory)
+    catalog = voice_catalog or CartesiaVoiceCatalog(settings.cartesia_api_key.get_secret_value())
+    manager = SessionManager(
+        settings, defaults, media, pipeline_factory or factory, voice_catalog=catalog
+    )
     manager.validate(defaults)
 
     @asynccontextmanager
@@ -159,6 +164,43 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     @app.get("/api/config/defaults")
     async def api_defaults():
         return defaults.model_dump()
+
+    @app.get("/api/config/voices")
+    async def voices():
+        await catalog.refresh()
+        defaults_by_id = {
+            voice: Voice(id=voice, name="Default voice" if voice == defaults.tts_voice_id else voice)
+            for voice in settings.voices(defaults)
+        }
+        available = defaults_by_id | catalog.voices
+        return {
+            "status": catalog.status,
+            "voices": [
+                voice.model_copy(
+                    update={
+                        "preview_url": f"/api/config/voices/{quote(voice.id, safe='')}/preview"
+                        if voice.preview_url
+                        else None
+                    }
+                )
+                for voice in available.values()
+            ],
+        }
+
+    @app.get("/api/config/voices/{voice_id}/preview")
+    async def voice_preview(voice_id: str):
+        try:
+            sample = await catalog.preview(voice_id)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            raise SessionError(502, "Cartesia voice preview unavailable") from None
+        if sample is None:
+            raise SessionError(404, "Voice preview unavailable")
+        media_type, audio = sample
+        return Response(
+            audio,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=900", "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/api/config/capabilities")
     async def capabilities():
@@ -271,7 +313,7 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
     ):
         runtime = manager.get(session_id, capability(authorization), host=True)
         try:
-            return manager.configure(runtime, body.configuration, body.expected_revision)
+            return await manager.configure(runtime, body.configuration, body.expected_revision)
         except SessionError:
             runtime.emit(
                 "configuration.status", data={"state": "rejected", "revision": runtime.revision}
@@ -321,11 +363,14 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
             await asyncio.wait_for(websocket.send_json(body), 2)
 
         cursor = -1
+        draft_signal = None
+        receive = asyncio.create_task(websocket.receive_text())
         try:
             while True:
-                if cursor != runtime.log.seq:
+                if cursor != runtime.log.seq or draft_signal is not runtime.draft_signal:
                     batch = runtime.log.after(cursor) if settings.enable_event_stream else []
                     cursor = runtime.log.seq
+                    draft_signal = runtime.draft_signal
                     await send(
                         {
                             "version": 1,
@@ -337,14 +382,27 @@ def create_app(settings=None, defaults=None, media=None, pipeline_factory=None):
                 if runtime.state == "closed" or not runtime.authorized(key):
                     await websocket.close()
                     return
+                changed = asyncio.create_task(draft_signal.wait())
                 try:
-                    await asyncio.wait_for(websocket.receive_text(), 0.35)
-                except TimeoutError:
-                    pass
-        except (WebSocketDisconnect, TimeoutError, RuntimeError):
+                    done, _ = await asyncio.wait(
+                        (receive, changed), timeout=0.35, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if receive in done:
+                        receive.result()
+                        receive = asyncio.create_task(websocket.receive_text())
+                    if changed in done:
+                        await asyncio.sleep(0.07)
+                finally:
+                    changed.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.gather(changed, return_exceptions=True)
+        except (WebSocketDisconnect, TimeoutError, RuntimeError, asyncio.CancelledError):
             pass
         finally:
+            receive.cancel()
             runtime.telemetry_clients -= 1
+            with suppress(asyncio.CancelledError):
+                await asyncio.gather(receive, return_exceptions=True)
 
     dist = settings.frontend_dist.resolve()
     if (dist / "assets").is_dir():

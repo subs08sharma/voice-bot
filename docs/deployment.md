@@ -26,8 +26,8 @@ The SPA fallback serves frontend routes and reserves API, health, readiness, and
 | Setting | Role |
 | --- | --- |
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Cloud media endpoint and server-side room and token operations |
-| `CARTESIA_API_KEY` | Ink-2 recognition and Sonic synthesis. Sonic still requires it when Flux is selected. |
-| `TTS_VOICE_ID` | Default server-approved Sonic voice |
+| `CARTESIA_API_KEY` | Ink-2 recognition, Sonic synthesis, and public voice discovery. Sonic still requires it when Flux is selected. |
+| `TTS_VOICE_ID` | Optional override for the default Sonic voice |
 | `OPENROUTER_API_KEY` | LLM credential for the default OpenRouter backend |
 | `DEEPGRAM_API_KEY` | Enables the optional Flux recognizer |
 | `GROQ_API_KEY` | LLM credential when the deployment selects direct Groq |

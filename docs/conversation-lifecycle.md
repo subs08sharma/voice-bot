@@ -43,6 +43,8 @@ The direct track implicitly addresses the agent. Baseline waits for confirmed ST
 
 Interim transcripts update the UI. A confirmed human message enters context once. On STT reconnect, the adapter advances the stream epoch, clears the partial transcript, and drains the old turn before accepting a new one. An unfinalized fragment is excluded from semantic history. The group path uses the same native gate with room-level confirmation fenced by the originating turn and generation. See [group speculation](group-conversations.md#addressing-floor-and-playback).
 
+In either mode, the text released by the native gate goes to synthesis and to the browser as a generation-scoped assistant draft. The authenticated WebSocket coalesces rapid updates. A draft may advance ahead of audio. Speculative text held by the gate stays absent from the draft. When playback ends or is interrupted, the draft clears and the transcript shows the speech recorded for that response.
+
 ## Interruption, playback, and history
 
 Optional Silero provides an acoustic speech start that can trigger early direct interruption. The recognizer retains authority for final turn completion. Without Silero, the STT start event drives direct interruption. A committed interruption cancels generation and the Sonic context, clears controllable LiveKit audio, and invalidates timers. Generation identity and Sonic context IDs fence late text and audio. Group interruptions follow the room's configured floor and barge-in policy.
@@ -63,6 +65,8 @@ Protected HTTP routes use `Authorization: Bearer <capability>`. Connection respo
 | --- | --- |
 | `GET /health`, `GET /ready` | Public. Liveness and presence of required default provider settings. |
 | `GET /api/config/defaults`, `GET /api/config/capabilities` | Public. Editable defaults, provider options, allowlists, room limits, and schema. |
+| `GET /api/config/voices` | Public. Cached active public Cartesia voices and deployment-configured voice options. Includes names, locales, available previews, and catalog status. |
+| `GET /api/config/voices/{voice_id}/preview` | Public. Plays the provider's existing preview for an available public voice. Cartesia authentication stays on the server. |
 | `POST /api/sessions` | Public within admission limits. Creates a direct or group room. |
 | `POST /api/sessions/join` | Public with a valid group invite and display name. Issues a participant capability. |
 | `GET /api/sessions/{session_id}` | Direct participant or group member. Returns the room snapshot. |

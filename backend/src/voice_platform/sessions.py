@@ -22,6 +22,7 @@ from .domain import (
     Participant,
 )
 from .telemetry import EventLog, Payload
+from .voices import CartesiaVoiceCatalog
 
 log = logging.getLogger(__name__)
 type History = list[dict[str, str]]
@@ -151,6 +152,8 @@ class ConversationRuntime:
         self.agent_state = "listening"
         self.providers: dict[str, str] = {}
         self.transcript: deque[Payload] = deque(maxlen=60)
+        self.assistant_draft: Payload | None = None
+        self.draft_signal = asyncio.Event()
         self.partial = ""
         self.desired_configuration = session.agent.configuration
         self.desired_revision = 1
@@ -208,6 +211,25 @@ class ConversationRuntime:
         self.emit("media.participant", data={"connected": connected}, participant=self.human.id)
         self.wake.set()
 
+    def append_assistant_draft(self, generation: str, turn: str, text: str) -> None:
+        draft = self.assistant_draft
+        previous = draft["text"] if draft and draft["generation_id"] == generation else ""
+        next_text = (previous + text)[:6000]
+        if next_text != previous and next_text.strip():
+            self.assistant_draft = {"generation_id": generation, "turn_id": turn, "text": next_text}
+            self.notify_draft()
+
+    def clear_assistant_draft(self, generation: str | None = None) -> None:
+        if self.assistant_draft and (
+            generation is None or self.assistant_draft["generation_id"] == generation
+        ):
+            self.assistant_draft = None
+            self.notify_draft()
+
+    def notify_draft(self) -> None:
+        self.draft_signal.set()
+        self.draft_signal = asyncio.Event()
+
     def snapshot(self) -> Payload:
         return {
             "session_id": self.session.id,
@@ -226,6 +248,7 @@ class ConversationRuntime:
             "desired_configuration": self.desired_configuration.model_dump(),
             "configuration_status": self.configuration_status,
             "transcript": list(self.transcript),
+            "assistant_draft": self.assistant_draft,
             "partial": self.partial,
             "metrics": self.log.metrics.snapshot(),
             "cursor": self.log.seq,
@@ -233,6 +256,8 @@ class ConversationRuntime:
 
     def set_state(self, state: str, reason: str | None = None):
         self.state = state
+        if state in ("closed", "failed"):
+            self.clear_assistant_draft()
         self.emit("session.state", data={"state": state, "reason": reason})
 
     def stage(self, config: SessionConfiguration, expected: int, *, reset=False) -> Payload:
@@ -289,6 +314,7 @@ class ConversationRuntime:
 
     def activate(self, handle: PipelineHandle, *, reset: bool = False):
         if reset:
+            self.clear_assistant_draft()
             self.transcript.clear()
             self.partial = ""
             self.emit("conversation.reset")
@@ -489,6 +515,7 @@ class GroupRoomRuntime(ConversationRuntime):
 
     def activate(self, handle, *, reset=False):
         if reset:
+            self.clear_assistant_draft()
             self.history_entries.clear()
             self.transcript.clear()
             self.context_revision += 1
@@ -560,9 +587,11 @@ class SessionManager:
         media: MediaService,
         factory: PipelineFactory,
         allocator: LocalSessionAllocator | None = None,
+        voice_catalog: CartesiaVoiceCatalog | None = None,
     ):
         self.settings, self.defaults, self.media, self.factory = settings, defaults, media, factory
         self.allocator = allocator or LocalSessionAllocator()
+        self.voice_catalog = voice_catalog
         self.created: deque[tuple[float, str]] = deque()
         self.join_attempts: deque[tuple[float, str]] = deque()
         self.closed = False
@@ -576,8 +605,15 @@ class SessionManager:
             raise SessionError(422, str(exc)) from None
         if (
             config.tts_voice_id or self.defaults.tts_voice_id
-        ) and config.tts_voice_id not in self.settings.voices(self.defaults):
+        ) and (
+            config.tts_voice_id not in self.settings.voices(self.defaults)
+            and (self.voice_catalog is None or config.tts_voice_id not in self.voice_catalog.voices)
+        ):
             raise SessionError(422, "Choose a voice enabled for this deployment")
+
+    async def _refresh_voice(self, voice: str):
+        if self.voice_catalog and voice and voice not in self.settings.voices(self.defaults):
+            await self.voice_catalog.refresh()
 
     def _check_stt_capacity(
         self, provider: STTProvider, current: ConversationRuntime | None = None, slots: int = 1
@@ -600,7 +636,10 @@ class SessionManager:
         if used + slots > self.settings.stt_limit(provider):
             raise SessionError(503, f"All {provider.title()} transcription slots are busy")
 
-    def configure(self, runtime: ConversationRuntime, config: SessionConfiguration, expected: int):
+    async def configure(
+        self, runtime: ConversationRuntime, config: SessionConfiguration, expected: int
+    ):
+        await self._refresh_voice(config.tts_voice_id)
         self.validate(config)
         self._check_stt_capacity(config.stt.provider, current=runtime, slots=runtime.human_slots)
         return runtime.stage(config, expected)
@@ -637,6 +676,7 @@ class SessionManager:
     async def create(
         self, client: str, config: SessionConfiguration, *, mode="direct", display_name="You"
     ) -> Payload:
+        await self._refresh_voice(config.tts_voice_id)
         self.validate(config)
         self._admit(client, config.stt.provider)
         session_id = secrets.token_urlsafe(18)

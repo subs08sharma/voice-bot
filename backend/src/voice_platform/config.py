@@ -1,7 +1,15 @@
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_FILES = ("../.env", ".env")
@@ -54,6 +62,17 @@ ProviderSlug = Annotated[
     str, StringConstraints(max_length=80, pattern=r"^[a-z0-9-]+(?:/[a-z0-9-]+)*$")
 ]
 PHRASES = ("Let me think.", "One moment.", "Okay.", "Let me check.")
+DEFAULT_CARTESIA_VOICE = "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4"
+REPLY_LANGUAGES = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "it": "Italian",
+    "ja": "Japanese",
+    "hi": "Hindi",
+}
 PROMPT = (
     "You are a helpful, natural conversational voice assistant. Respond directly and concisely "
     "using language suitable for spoken conversation. Prefer short sentences. Avoid markdown, "
@@ -171,6 +190,12 @@ class SessionConfiguration(BaseModel):
     acknowledgement_phrases: tuple[str, ...] = Field(PHRASES, min_length=1, max_length=4)
     group: GroupConfiguration = Field(default_factory=GroupConfiguration)
 
+    def reply_instruction(self) -> str:
+        instruction = f"Reply in {REPLY_LANGUAGES[self.tts_language]}."
+        if self.tts_language == "hi":
+            instruction += " Use Devanagari for Hindi and preserve proper names where appropriate."
+        return f"{self.system_prompt}\n\n{instruction}"
+
     @model_validator(mode="before")
     @classmethod
     def migrate_flux_exports(cls, data):
@@ -199,6 +224,12 @@ class SessionConfiguration(BaseModel):
             raise ValueError("Acknowledgement phrases must be unique")
         if self.enable_cached_acknowledgements and self.tts_language != "en":
             raise ValueError("Cached acknowledgement phrases are available in English")
+        if (
+            self.tts_language == "hi"
+            and isinstance(self.stt, DeepgramSTTConfiguration)
+            and self.stt.model == "flux-general-en"
+        ):
+            raise ValueError("For Hindi speech use Cartesia Ink-2 or Flux Multilingual")
         return self
 
 
@@ -206,6 +237,12 @@ class SessionDefaults(SessionConfiguration, BaseSettings):
     model_config = SettingsConfigDict(
         env_file=ENV_FILES, env_nested_delimiter="__", extra="ignore", frozen=True
     )
+    tts_voice_id: str = Field(DEFAULT_CARTESIA_VOICE, max_length=64)
+
+    @field_validator("tts_voice_id", mode="before")
+    @classmethod
+    def blank_voice_uses_default(cls, value):
+        return value or DEFAULT_CARTESIA_VOICE
 
 
 class Settings(BaseSettings):

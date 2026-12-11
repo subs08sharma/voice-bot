@@ -641,6 +641,8 @@ async def test_shared_pipeline_synthesizes_and_publishes_only_the_confirmed_grou
         await service._call_event_handler("on_connected")
 
     async def synthesize(service, text, context_id):
+        draft = runtime.snapshot()["assistant_draft"]
+        assert draft and text in draft["text"] and not audio
         submitted.append(text)
         await service.append_to_audio_context(
             context_id,
@@ -676,11 +678,13 @@ async def test_shared_pipeline_synthesizes_and_publishes_only_the_confirmed_grou
         scene.event("alice", Signal.EAGER, 20, QUESTION, queued=True)
         await until(lambda: generated)
         assert not submitted and not audio
+        assert runtime.snapshot()["assistant_draft"] is None
         scene.event("alice", Signal.END, 30, QUESTION, queued=True)
         await until(lambda: runtime.log.metrics.snapshot()["completed"] == 1)
         assert len(generated) == 1
         assert submitted == ["Use option 1."] and audio
         reply = runtime.history_entries[-1]
+        assert runtime.snapshot()["assistant_draft"] is None
         assert (
             reply["generated_text"] == reply["synthesized_text"] == reply["text"] == "Use option 1."
         )

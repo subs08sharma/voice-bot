@@ -153,7 +153,8 @@ async def test_revision_waits_then_applies_and_failing_update_rolls_back():
 def test_api_capabilities_websocket_and_cross_session_isolation():
     media, pipelines = Media(), Pipelines()
     config = SessionConfiguration(tts_voice_id="test")
-    with TestClient(create_app(settings(), config, media, pipelines)) as client:
+    app = create_app(settings(enable_event_stream=False), config, media, pipelines)
+    with TestClient(app) as client:
         assert client.get("/ready").status_code == 200
         assert client.get("/api/config/capabilities").json()["modes"] == ["direct", "group"]
         assert client.post("/api/sessions", content=b"x" * 17000).status_code == 413
@@ -169,6 +170,17 @@ def test_api_capabilities_websocket_and_cross_session_isolation():
             assert envelope["version"] == 1
             assert envelope["snapshot"]["session_id"] == session["session_id"]
             assert "capability" not in envelope["snapshot"]
+            runtime = app.state.manager.get(session["session_id"], session["capability"])
+            client.portal.call(runtime.append_assistant_draft, "generation-1", "turn-1", "Hello")
+            for _ in range(3):
+                envelope = websocket.receive_json()
+                if envelope["snapshot"]["assistant_draft"]:
+                    break
+            assert envelope["events"] == []
+            assert envelope["snapshot"]["assistant_draft"]["text"] == "Hello"
+            assert envelope["snapshot"]["transcript"] == []
+            client.portal.call(runtime.clear_assistant_draft, "generation-1")
+            assert websocket.receive_json()["snapshot"]["assistant_draft"] is None
         assert client.delete(url, headers=headers).status_code == 202
     assert not media.rooms
 
@@ -288,7 +300,7 @@ async def test_room_and_stt_slots_stay_reserved_during_provider_switch():
     try:
         await until(lambda: runtime.state == "active")
         pipelines.handles[runtime.session.id].idle = False
-        manager.configure(runtime, deepgram, 1)
+        await manager.configure(runtime, deepgram, 1)
         with pytest.raises(SessionError, match="Deepgram transcription slots"):
             await manager.create("local", deepgram)
         with pytest.raises(SessionError, match="Cartesia transcription slots"):

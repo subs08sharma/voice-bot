@@ -128,6 +128,7 @@ class GroupTurnState(TurnState):
         playback.finished = True
         generation = playback.generation
         identity = generation.identity.id
+        self.runtime.clear_assistant_draft(identity)
         self.coordinator.put(AgentEvent("generated", identity, playback.generated))
         self.coordinator.put(AgentEvent("synthesized", identity, playback.synthesized))
         self.emit("output.stopped", generation=generation)
@@ -334,6 +335,7 @@ class GroupAgentExecutor:
                 self.state.ack.cancel_ack()
             if command.action in ("cancel", "interrupt"):
                 playback.generation.cancelled = True
+                self.state.runtime.clear_assistant_draft(command.request.id)
                 playback.stopped_at = now_ms()
                 if command.action == "interrupt" and self.state.clear_audio:
                     self.state.clear_audio()

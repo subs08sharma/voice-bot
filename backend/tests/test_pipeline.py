@@ -267,6 +267,9 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(
         return stream()
 
     async def synthesize(self, text, context_id):
+        draft = runtime.snapshot()["assistant_draft"]
+        assert draft and text in draft["text"]
+        assert "hidden" not in draft["text"]
         submitted.append(text)
         await self.append_to_audio_context(
             context_id,
@@ -320,6 +323,7 @@ async def test_openrouter_pipeline_synthesizes_only_committed_answer(
             abandoned = handle.state.generation
             await until(lambda: abandoned.first_text)
         assert not submitted and not transport.onsets.points
+        assert runtime.snapshot()["assistant_draft"] is None
 
         if resolution == "teardown":
             await handle.stop()

@@ -1,6 +1,7 @@
 import { Download, RotateCcw, SlidersHorizontal } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { Capabilities, Configuration, DeepgramSTT, GroupConfiguration } from './types'
+import { VoicePicker } from './VoicePicker'
 
 export function ConfigurationPanel({ value, defaults, capabilities, update, live, apply, applying, group, readOnly }:
   { value: Configuration; defaults: Configuration; capabilities: Capabilities; update: (value: Configuration) => void;
@@ -92,7 +93,11 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
     </div>
     {section('Turn detection', <>
       <label className="select-row">Speech-to-text provider<select value={stt.provider}
-        onChange={event => set('stt', capabilities.stt_providers[event.target.value as Configuration['stt']['provider']].defaults)}>
+        onChange={event => {
+          const next = capabilities.stt_providers[event.target.value as Configuration['stt']['provider']].defaults
+          set('stt', next.provider === 'deepgram' && value.tts_language === 'hi'
+            ? { ...next, model: 'flux-general-multi' } : next)
+        }}>
         <option value="cartesia">Cartesia Ink-2</option>
         <option value="deepgram" disabled={capabilities.stt_providers.deepgram.missing.length > 0}>
           Deepgram Flux{capabilities.stt_providers.deepgram.missing.length > 0 ? ' · key required' : ''}
@@ -107,7 +112,8 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
       </> : <>
         <label className="select-row">Flux model<select value={stt.model}
           onChange={event => set('stt', { ...stt, model: event.target.value as DeepgramSTT['model'] })}>
-          <option value="flux-general-en">English</option><option value="flux-general-multi">Multilingual</option>
+          <option value="flux-general-en" disabled={value.tts_language === 'hi'}>English</option>
+          <option value="flux-general-multi">Multilingual</option>
         </select></label>
         {value.eager_enabled && sttNumber('Eager EOT confidence', stt.eager_eot_threshold, next => set('stt', { ...stt, eager_eot_threshold: next }), 0.3, 0.9, 0.01)}
         {sttNumber('Final EOT confidence', stt.eot_threshold, next => set('stt', { ...stt, eot_threshold: next }), 0.5, 0.99, 0.01)}
@@ -147,11 +153,14 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
     </>)}
     {section('Speech synthesis', <>
       {select('Cartesia model', 'tts_model', options(['sonic-3.6', 'sonic-3.5']))}
-      {select('Voice', 'tts_voice_id', capabilities.voices.length
-        ? Object.fromEntries(capabilities.voices.map((voice, i) => [voice, i === 0 ? 'Default voice' : `Voice ${i + 1} · ${voice.slice(0, 8)}`]))
-        : { '': 'Server voice required' })}
-      {select('Language', 'tts_language', { en: 'English', es: 'Spanish', fr: 'French', de: 'German',
-        pt: 'Portuguese', it: 'Italian', ja: 'Japanese', hi: 'Hindi' })}
+      <VoicePicker voiceId={value.tts_voice_id} fallbackIds={capabilities.voices} language={value.tts_language}
+        onVoice={next => set('tts_voice_id', next)}
+        onLanguage={(language, voice) => update({
+          ...value, tts_language: language, tts_voice_id: voice,
+          enable_cached_acknowledgements: language === 'en' && value.enable_cached_acknowledgements,
+          stt: language === 'hi' && stt.provider === 'deepgram'
+            ? { ...stt, model: 'flux-general-multi' } : stt,
+        })} />
       {number('Speed', 'tts_speed', 0.6, 1.5, 0.05)}
       <label className="select-row">Text aggregation<select value={value.tts_text_aggregation} onChange={event => {
         const mode = event.target.value
@@ -161,7 +170,7 @@ export function ConfigurationPanel({ value, defaults, capabilities, update, live
     </>)}
     {section('Conversation', <>
       {!group && toggle('Interruptions', 'enable_interruption')}
-      {toggle('Cached acknowledgements', 'enable_cached_acknowledgements')}
+      {value.tts_language === 'en' && toggle('Cached acknowledgements', 'enable_cached_acknowledgements')}
       {value.enable_cached_acknowledgements && <>
         {number('Acknowledgement delay (ms)', 'acknowledgement_delay_ms', 200, 2500)}
         {capabilities.acknowledgements.map(phrase => <label className="toggle-row" key={phrase}>{phrase}

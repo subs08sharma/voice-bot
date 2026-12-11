@@ -1,6 +1,6 @@
 # Configuration
 
-Copy `.env.example` for local settings. Server-only values include credentials, enabled voices and models, the optional Deepgram region and application limits. `GET /api/config/defaults` returns the editable defaults. `GET /api/config/capabilities` returns provider availability, provider-specific defaults and presets, stream limits, allowlists and the per-session JSON Schema.
+Copy `.env.example` for local settings. Server-only values include credentials, enabled models, the optional Deepgram region and application limits. `GET /api/config/defaults` returns the editable defaults. `GET /api/config/capabilities` returns provider availability, provider-specific defaults and presets, stream limits, allowlists and the per-session JSON Schema.
 
 | Area | Defaults and constraints |
 | --- | --- |
@@ -50,13 +50,21 @@ Set `DEEPGRAM_API_KEY` to make Flux available. To make it the server default, se
 
 The default deployment requires only `OPENROUTER_API_KEY` for inference. `LLM_BACKEND=groq` and `GROQ_API_KEY` opt into the direct Groq extension and hide the OpenRouter routing controls. Selecting `groq` as an upstream from an OpenRouter deployment uses the OpenRouter credential.
 
+## Reply language and voices
+
+In **Speech synthesis**, **Reply language** sets the language instruction used by the LLM and the language used by Sonic. Hindi replies use Devanagari. Cartesia Ink-2 automatically recognizes Hindi. With Deepgram selected, use Flux Multilingual for Hindi. Cached acknowledgements are available for English replies. [Cartesia STT languages](https://docs.cartesia.ai/use-the-api/stt/languages)
+
+The voice picker discovers active public voices through Cartesia using the server's existing API key. Search by voice name or filter by language or accent, including Hindi locales on multilingual voices. Preview controls play the provider's sample when available. Cartesia's catalog metadata describes the sample and available accents. The **Reply language** still controls the language passed to the synthesizer. [Cartesia List Voices](https://docs.cartesia.ai/api-reference/voices/list)
+
+`TTS_VOICE_ID` is an optional override for the built-in Skylar default. Existing deployments can keep their configured default and optional `TTS_VOICE_IDS` overrides. Catalog discovery excludes private and archived voices. The backend caches successful responses for 15 minutes and serves the last successful catalog and configured voices during a temporary outage. The room host controls the voice and reply language in group mode.
+
 ## Group rooms
 
 Select **Create group** in the playground or pass `mode: "group"` in the session creation request. Room-only options are nested under `group`. Environment defaults use `GROUP__` keys. The server advertises the maximum room size and reserves STT capacity per human. Connected participant streams confirm their effective revision individually. The room reports partial configuration if any connected participant stream is disconnected, muted, or still starting. Only the host may change shared settings. See [Group conversations](group-conversations.md).
 
 | Setting | Default and effect |
 | --- | --- |
-| `agent_name`, `agent_aliases` | Alex, with `assistant` as an alias. The response policy uses these names for spoken addressing. |
+| `agent_name`, `agent_aliases` | Alex, with `assistant` as an alias. The response policy also recognizes common Devanagari transcriptions of both defaults. |
 | `response_policy` | `contextual`. Also supports `explicit` and `open`. |
 | `ambiguous_classifier_enabled` | Off. Enables a bounded inference for selected ambiguous turns. |
 | `floor_settling_ms` | 100 ms after a contested floor clears. |

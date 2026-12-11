@@ -88,6 +88,7 @@ textarea { resize: vertical; }
 .transcript-line.partial { border: 1px dashed #9cacdf; }
 .transcript-line small { font: 10px var(--mono); color: var(--muted); }
 .transcript-line p { margin-top: 3px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.voice-preview { width: 100%; min-width: 0; height: 36px; }
 .call-controls { border-top: 1px solid var(--line); padding: 11px 15px; display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
 .call-buttons, .microphone-select { display: flex; align-items: center; gap: 7px; }
 .microphone-select { color: var(--muted); flex: 1 1 145px; max-width: 220px; }
